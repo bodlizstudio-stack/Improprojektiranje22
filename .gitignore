@@ -1,0 +1,17 @@
+# Odvisnosti in gradnja
+node_modules/
+.next/
+out/
+*.tsbuildinfo
+/data/
+
+# Okoljske spremenljivke (nikoli ne shranjuj skrivnosti v Git)
+.env*
+!.env.example
+
+# Sistemske datoteke
+.DS_Store
+Thumbs.db
+
+/src/generated/prisma
+.vercel

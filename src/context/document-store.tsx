@@ -1,0 +1,2928 @@
+"use client";
+
+import React, {
+  createContext,
+  useCallback,
+  useContext,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
+import {
+  DEFAULT_GEMINI_MODEL,
+  isAllowedGeminiModel,
+  QUEUE_DELAY_BY_SPEED,
+  type AiProviderMode,
+  type AiRuntimeInfo,
+  type AiUsageSnapshot,
+  type AllowedGeminiModel,
+  type ExtractionResult,
+  type FieldConfidenceMap,
+  type QueueSpeedMode,
+} from "@/lib/ai/types";
+import {
+  checkInvoiceMath,
+  computeDatumA,
+  computeMesecObracuna,
+  DEFAULT_COMPANIES,
+  DEFAULT_FILENAME_RULE,
+  deriveDateFields,
+  DocumentMetadataSchema,
+  FilenameRuleConfigSchema,
+  getActiveFilenameOptions,
+  getTodayIsoDate,
+  getTodaySlovenianDate,
+  isInvoiceType,
+  isoDateToSlovenianDate,
+  isOwnCompanyName,
+  isValidSlovenianDate,
+  migrateCompaniesRegistry,
+  OWN_COMPANY_RECIPIENT_WARNING,
+  type CompanyOption,
+  type DocumentMetadata,
+  type FilenameRuleConfig,
+} from "@/lib/schemas/document";
+import {
+  BLOCKED_EXECUTABLE_EXTENSIONS,
+  extractSafeFileExtension,
+  getMimeTypeForFileName,
+  isImageFileName,
+  isPdfFileName,
+  isTextExtractableFileName,
+  MAX_PDF_SIZE_BYTES,
+  MAX_PDF_SIZE_MB,
+} from "@/lib/security/pdf-validator";
+import { MAX_XLSX_SIZE_BYTES } from "@/lib/security/xlsx-validator";
+import type { AuthMode, StorageMode } from "@/lib/runtime-mode";
+import {
+  clearAllBrowserFileBytes,
+  deleteBrowserFileBytes,
+  getBrowserFileBytes,
+  readBrowserLedger,
+  saveBrowserFileBytes,
+  writeBrowserLedger,
+  type BrowserLedgerRecord,
+} from "@/lib/storage/browser-storage";
+import {
+  buildRenamedZipArchive,
+  type ZipDocumentEntry,
+} from "@/lib/zip-builder";
+
+export type DocumentStatus =
+  | "queued"
+  | "processing"
+  | "review"
+  | "warning"
+  | "error"
+  | "manual"
+  | "confirmed";
+
+export interface BulkConfirmErrorItem {
+  id: number;
+  fileName: string;
+  reason: string;
+}
+
+export interface BulkConfirmState {
+  running: boolean;
+  current: number;
+  total: number;
+  succeeded: number;
+  failed: number;
+  errors: BulkConfirmErrorItem[];
+}
+
+export interface LinkedExcelState {
+  file: File;
+  fileName: string;
+  sheetName: string;
+  existingRows: number;
+  maxId: number | null;
+  nextId: number;
+}
+
+export interface WorkspaceDocument {
+  uid: string;
+  originalFileName: string;
+  file: File | null;
+  fileBytes?: Uint8Array | null;
+  fileSizeBytes?: number | null;
+  previewUrl: string;
+  status: DocumentStatus;
+  metadata: DocumentMetadata;
+  confidence: FieldConfidenceMap;
+  missingFields: Array<keyof DocumentMetadata>;
+  warnings: string[];
+  provider?: AiProviderMode;
+  providerLabel?: string;
+  extractedTextPreview?: string | null;
+  error?: string;
+  dbId?: string | null;
+  localArchiveRelPath?: string | null;
+  archiveState?: "idle" | "saving" | "saved" | "warning";
+  archiveSummary?: string;
+  archiveWarnings?: string[];
+  hasHandwriting?: boolean;
+  handwritingNote?: string | null;
+  uncertainFields?: Array<keyof DocumentMetadata>;
+  /**
+   * Označuje dokument, ki je že potrjen in arhiviran ter skrit z Delovne mize za sprostitev RAM-a,
+   * a ostaja na voljo v zavihku Tabela & Izvoz (/evidenca).
+   */
+  archivedOffDesk?: boolean;
+}
+
+export interface ArchiveClearResponse {
+  ok: boolean;
+  clearedCount?: number;
+  nextId?: number;
+  backupFileName?: string;
+  backupRelPath?: string;
+  error?: string;
+}
+
+interface SettingsState {
+  startingId: number;
+  companies: CompanyOption[];
+  geminiModel: AllowedGeminiModel;
+  queueSpeed: QueueSpeedMode;
+}
+
+const SETTINGS_STORAGE_KEY = "inpro22_workspace_settings_v1";
+const FILENAME_RULE_STORAGE_KEY = "inpro22_filename_rule_v1";
+
+const DEFAULT_CONFIDENCE: FieldConfidenceMap = {
+  datumPrejema: "medium",
+  mesecObracuna: "medium",
+  vrstaDokumenta: "medium",
+  podjetje: "medium",
+  sifraPodjetja: "medium",
+  stInterneFakture: "high",
+  stDobaviteljeveFakture: "high",
+  naslovnik: "low",
+  vrstaStoritve: "low",
+  neto: "medium",
+  ddv: "medium",
+  bruto: "medium",
+  placano: "high",
+  zalozenaSredstva: "high",
+};
+
+export interface ArchiveInfo {
+  configuredValue: string;
+  resolvedPath: string;
+  envVar: "DRIVE_ARCHIVE_DIR" | "LOCAL_ARCHIVE_DIR" | "default";
+  driveArchiveActive: boolean;
+  ledgerPath: string;
+}
+
+export interface QueueProgressState {
+  active: boolean;
+  total: number;
+  completed: number;
+  pending: number;
+  paused: boolean;
+  cooldownSeconds: number;
+  currentDelayMs: number;
+  currentFileName: string | null;
+}
+
+interface DocumentStoreContextValue {
+  documents: WorkspaceDocument[];
+  selectedUid: string | null;
+  selectedDocument: WorkspaceDocument | null;
+  confirmedDocuments: WorkspaceDocument[];
+  startingId: number;
+  companies: CompanyOption[];
+  geminiModel: AllowedGeminiModel;
+  queueSpeed: QueueSpeedMode;
+  aiInfo: AiRuntimeInfo;
+  aiUsage: AiUsageSnapshot | null;
+  refreshAiUsage: (modelOverride?: AllowedGeminiModel) => Promise<void>;
+  updateAiUsageSettings: (patch: {
+    dailyRequestLimit?: number | null;
+    resetToday?: boolean;
+  }) => Promise<void>;
+  archiveInfo: ArchiveInfo | null;
+  storageMode: StorageMode;
+  authMode: AuthMode;
+  maxUploadMb: number;
+  userEmail: string;
+  uploadError: string | null;
+  setUploadError: (msg: string | null) => void;
+  linkedExcel: LinkedExcelState | null;
+  linkingExcel: boolean;
+  linkedExcelError: string | null;
+  setLinkedExcelError: (msg: string | null) => void;
+  importExistingExcel: (file: File) => Promise<number | null>;
+  clearLinkedExcel: () => void;
+  batchReceiptDateIso: string;
+  batchReceiptDateSlovenian: string;
+  useUniformBatchDate: boolean;
+  setBatchReceiptDateIso: (isoDate: string) => void;
+  setUseUniformBatchDate: (enabled: boolean) => void;
+  applyBatchDateToUnconfirmed: () => number;
+  selectDocument: (uid: string) => void;
+  uploadFiles: (files: File[]) => Promise<void>;
+  reanalyzeDocument: (
+    uid: string,
+    options?: { modelOverride?: AllowedGeminiModel }
+  ) => Promise<void>;
+  updateDocumentMetadata: (uid: string, patch: Partial<DocumentMetadata>) => void;
+  confirmDocument: (uid: string) => { ok: boolean; error?: string };
+  bulkConfirmState: BulkConfirmState | null;
+  confirmAllDocuments: (options?: { onlyComplete?: boolean }) => Promise<void>;
+  dismissBulkConfirmSummary: () => void;
+  zipExporting: boolean;
+  zipExportError: string | null;
+  setZipExportError: (msg: string | null) => void;
+  downloadWorkspaceZip: () => Promise<void>;
+  removeDocument: (uid: string) => void;
+  clearConfirmedFromDesk: () => number;
+  clearAllDocuments: () => void;
+  archiveClearLedger: () => Promise<ArchiveClearResponse>;
+  updateSettings: (next: SettingsState) => void;
+  filenameRule: FilenameRuleConfig;
+  updateFilenameRule: (next: FilenameRuleConfig) => void;
+  resetFilenameRule: () => void;
+  queueProgress: QueueProgressState;
+  pauseQueue: () => void;
+  resumeQueue: () => void;
+}
+
+const DocumentStoreContext = createContext<DocumentStoreContextValue | null>(
+  null
+);
+
+export function getDocumentAttentionReason(
+  doc: WorkspaceDocument,
+  companies?: CompanyOption[]
+): string | null {
+  if (doc.status === "error") {
+    return doc.error || "Napaka pri AI obdelavi";
+  }
+  if (doc.status === "manual") {
+    return "Ročni vnos";
+  }
+  if (isOwnCompanyName(doc.metadata.naslovnik, companies)) {
+    return "V polju Naslovnik je lastno podjetje";
+  }
+  if (doc.metadata.naslovnik.trim().toUpperCase() === "NEZNANO") {
+    return "Naslovnik je NEZNANO";
+  }
+  if (doc.missingFields.length > 0) {
+    return "Manjkajoče obvezno polje";
+  }
+  const syncedDates = deriveDateFields(doc.metadata.datumPrejema);
+  const parsed = DocumentMetadataSchema.safeParse({
+    ...doc.metadata,
+    ...syncedDates,
+    naslovnik: doc.metadata.naslovnik.trim().toUpperCase(),
+    vrstaStoritve: doc.metadata.vrstaStoritve.trim().toUpperCase(),
+  });
+  if (!parsed.success) {
+    return parsed.error.issues[0]?.message ?? "Manjkajoče obvezno polje";
+  }
+  return null;
+}
+
+function evaluateDocumentStatus(
+  metadata: DocumentMetadata,
+  missingFields: Array<keyof DocumentMetadata>,
+  warnings: string[],
+  alreadyConfirmed: boolean,
+  uncertainFields: Array<keyof DocumentMetadata> = [],
+  isManualFile = false
+): DocumentStatus {
+  const mathCheck = checkInvoiceMath(metadata.neto, metadata.ddv, metadata.bruto);
+  const parsed = DocumentMetadataSchema.safeParse(metadata);
+
+  if (alreadyConfirmed && parsed.success && mathCheck.valid) {
+    return "confirmed";
+  }
+  if (isManualFile) {
+    return parsed.success && mathCheck.valid ? "review" : "manual";
+  }
+  if (
+    !mathCheck.valid ||
+    missingFields.length > 0 ||
+    uncertainFields.length > 0 ||
+    warnings.length > 0 ||
+    !parsed.success
+  ) {
+    return "warning";
+  }
+  return "review";
+}
+
+export function DocumentStoreProvider({
+  children,
+}: {
+  children: React.ReactNode;
+}) {
+  const [allDocuments, setAllDocuments] = useState<WorkspaceDocument[]>([]);
+  const [selectedUid, setSelectedUid] = useState<string | null>(null);
+  const [startingId, setStartingId] = useState<number>(70001);
+  const [companies, setCompanies] = useState<CompanyOption[]>(DEFAULT_COMPANIES);
+  const [geminiModel, setGeminiModel] =
+    useState<AllowedGeminiModel>(DEFAULT_GEMINI_MODEL);
+  const [queueSpeed, setQueueSpeed] = useState<QueueSpeedMode>("auto");
+  const [queueProgress, setQueueProgress] = useState<QueueProgressState>({
+    active: false,
+    total: 0,
+    completed: 0,
+    pending: 0,
+    paused: false,
+    cooldownSeconds: 0,
+    currentDelayMs: QUEUE_DELAY_BY_SPEED.auto,
+    currentFileName: null,
+  });
+  const [uploadError, setUploadError] = useState<string | null>(null);
+  const [linkedExcel, setLinkedExcel] = useState<LinkedExcelState | null>(null);
+  const [linkingExcel, setLinkingExcel] = useState<boolean>(false);
+  const [linkedExcelError, setLinkedExcelError] = useState<string | null>(null);
+  const [batchReceiptDateIso, setBatchReceiptDateIsoState] = useState<string>(
+    () => getTodayIsoDate()
+  );
+  const [useUniformBatchDate, setUseUniformBatchDateState] =
+    useState<boolean>(true);
+  const [userEmail, setUserEmail] = useState<string>("");
+  const [archiveInfo, setArchiveInfo] = useState<ArchiveInfo | null>(null);
+  const [storageMode, setStorageMode] = useState<StorageMode>("local");
+  const [authMode, setAuthMode] = useState<AuthMode>("password");
+  const [maxUploadMb, setMaxUploadMb] = useState<number>(MAX_PDF_SIZE_MB);
+  const [filenameRule, setFilenameRule] = useState<FilenameRuleConfig>(
+    DEFAULT_FILENAME_RULE
+  );
+  const [aiInfo, setAiInfo] = useState<AiRuntimeInfo>({
+    mode: "mock",
+    configuredMode: "mock",
+    label: "Testni način",
+  });
+  const [aiUsage, setAiUsage] = useState<AiUsageSnapshot | null>(null);
+  const [bulkConfirmState, setBulkConfirmState] =
+    useState<BulkConfirmState | null>(null);
+  const [zipExporting, setZipExporting] = useState<boolean>(false);
+  const [zipExportError, setZipExportError] = useState<string | null>(null);
+
+  const bulkConfirmLockRef = useRef<boolean>(false);
+  const nextIdRef = useRef<number>(70001);
+  const persistedNextIdRef = useRef<number>(70001);
+  const urlsRef = useRef<Set<string>>(new Set());
+  const queueRef = useRef<
+    Array<{
+      uid: string;
+      file: File;
+      fileBytes?: Uint8Array;
+      modelOverride?: AllowedGeminiModel;
+      retryCount?: number;
+    }>
+  >([]);
+  const queueRunningRef = useRef<boolean>(false);
+  const queuePausedRef = useRef<boolean>(false);
+  const adaptiveDelayMsRef = useRef<number>(QUEUE_DELAY_BY_SPEED.auto);
+  const consecutiveSuccessRef = useRef<number>(0);
+  const batchTotalRef = useRef<number>(0);
+  const batchCompletedRef = useRef<number>(0);
+  const cooldownSecondsRef = useRef<number>(0);
+  const currentFileNameRef = useRef<string | null>(null);
+  const cancelledUidsRef = useRef<Set<string>>(new Set());
+  const companiesRef = useRef<CompanyOption[]>(DEFAULT_COMPANIES);
+  const geminiModelRef = useRef<AllowedGeminiModel>(DEFAULT_GEMINI_MODEL);
+  const queueSpeedRef = useRef<QueueSpeedMode>("auto");
+  const allDocumentsRef = useRef<WorkspaceDocument[]>([]);
+  const batchReceiptDateIsoRef = useRef<string>(batchReceiptDateIso);
+  const useUniformBatchDateRef = useRef<boolean>(true);
+  const filenameRuleRef = useRef<FilenameRuleConfig>(DEFAULT_FILENAME_RULE);
+  const storageModeRef = useRef<StorageMode>("local");
+  const maxUploadMbRef = useRef<number>(MAX_PDF_SIZE_MB);
+
+  useEffect(() => {
+    companiesRef.current = companies;
+  }, [companies]);
+
+  useEffect(() => {
+    geminiModelRef.current = geminiModel;
+  }, [geminiModel]);
+
+  useEffect(() => {
+    queueSpeedRef.current = queueSpeed;
+  }, [queueSpeed]);
+
+  useEffect(() => {
+    allDocumentsRef.current = allDocuments;
+  }, [allDocuments]);
+
+  useEffect(() => {
+    batchReceiptDateIsoRef.current = batchReceiptDateIso;
+  }, [batchReceiptDateIso]);
+
+  useEffect(() => {
+    useUniformBatchDateRef.current = useUniformBatchDate;
+  }, [useUniformBatchDate]);
+
+  useEffect(() => {
+    filenameRuleRef.current = filenameRule;
+  }, [filenameRule]);
+
+  useEffect(() => {
+    let hasSavedGeminiModel = false;
+    try {
+      const saved = localStorage.getItem(SETTINGS_STORAGE_KEY);
+      if (saved) {
+        const parsed = JSON.parse(saved) as Partial<SettingsState>;
+        if (
+          typeof parsed.startingId === "number" &&
+          Number.isInteger(parsed.startingId) &&
+          parsed.startingId >= 1
+        ) {
+          setStartingId(parsed.startingId);
+          nextIdRef.current = parsed.startingId;
+        }
+        if (Array.isArray(parsed.companies) && parsed.companies.length > 0) {
+          const { companies: migratedCompanies, migrated } =
+            migrateCompaniesRegistry(parsed.companies);
+          setCompanies(migratedCompanies);
+          companiesRef.current = migratedCompanies;
+          if (migrated) {
+            try {
+              localStorage.setItem(
+                SETTINGS_STORAGE_KEY,
+                JSON.stringify({ ...parsed, companies: migratedCompanies })
+              );
+            } catch {
+              // Ignore storage write errors
+            }
+          }
+        }
+        if (
+          typeof parsed.geminiModel === "string" &&
+          isAllowedGeminiModel(parsed.geminiModel)
+        ) {
+          hasSavedGeminiModel = true;
+          setGeminiModel(parsed.geminiModel);
+          geminiModelRef.current = parsed.geminiModel;
+        }
+        if (
+          parsed.queueSpeed === "auto" ||
+          parsed.queueSpeed === "free_safe" ||
+          parsed.queueSpeed === "fast"
+        ) {
+          setQueueSpeed(parsed.queueSpeed);
+          queueSpeedRef.current = parsed.queueSpeed;
+        }
+      }
+    } catch {
+      // Neupoštevanje pokvarjenega lokalnega shranjevanja
+    }
+
+    try {
+      const savedRule = localStorage.getItem(FILENAME_RULE_STORAGE_KEY);
+      if (savedRule) {
+        const parsedRule = FilenameRuleConfigSchema.safeParse(
+          JSON.parse(savedRule)
+        );
+        if (parsedRule.success) {
+          setFilenameRule(parsedRule.data);
+          filenameRuleRef.current = parsedRule.data;
+        }
+      }
+    } catch {
+      // Neupoštevanje pokvarjenega lokalnega shranjevanja pravila
+    }
+
+    let cancelled = false;
+
+    fetch("/api/auth/me")
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        if (cancelled) return;
+        if (data?.user?.email) setUserEmail(data.user.email);
+        if (data?.archive) setArchiveInfo(data.archive);
+        if (data?.aiUsage) setAiUsage(data.aiUsage as AiUsageSnapshot);
+        if (data?.ai) {
+          setAiInfo(data.ai);
+          if (
+            !hasSavedGeminiModel &&
+            typeof data.ai.model === "string" &&
+            isAllowedGeminiModel(data.ai.model)
+          ) {
+            setGeminiModel(data.ai.model);
+            geminiModelRef.current = data.ai.model;
+          } else if (hasSavedGeminiModel) {
+            fetch(
+              `/api/ai-usage?model=${encodeURIComponent(
+                geminiModelRef.current
+              )}`
+            )
+              .then((r) => (r.ok ? r.json() : null))
+              .then((u) => {
+                if (!cancelled && u?.usage) {
+                  setAiUsage(u.usage as AiUsageSnapshot);
+                }
+              })
+              .catch(() => {});
+          }
+        }
+      })
+      .catch(() => {});
+
+    const hydrateLocalModeDocuments = () => {
+      fetch("/api/documents")
+        .then((res) => (res.ok ? res.json() : null))
+        .then((data) => {
+          if (cancelled || !data || !Array.isArray(data.documents)) return;
+          const hydrated: WorkspaceDocument[] = (
+            data.documents as Array<{
+              id: string;
+              docId: number;
+              datumA: string;
+              datumPrejema: string;
+              mesecObracuna: string;
+              vrstaDokumenta: DocumentMetadata["vrstaDokumenta"];
+              podjetje: string;
+              sifraPodjetja: string;
+              stInterneFakture: string;
+              stDobaviteljeveFakture: string;
+              naslovnik: string;
+              vrstaStoritve: string;
+              neto: number | null;
+              ddv: number | null;
+              bruto: number | null;
+              placano: DocumentMetadata["placano"];
+              zalozenaSredstva: DocumentMetadata["zalozenaSredstva"];
+              originalFileName: string;
+              fileExtension?: string;
+              fileSizeBytes?: number | null;
+              localArchiveRelPath: string | null;
+            }>
+          ).map((rec) => ({
+            uid: rec.id,
+            originalFileName: rec.originalFileName,
+            file: null,
+            fileSizeBytes: rec.fileSizeBytes ?? null,
+            previewUrl: `/api/documents/${encodeURIComponent(rec.id)}/pdf`,
+            status: "confirmed",
+            metadata: {
+              id: rec.docId,
+              datumA: rec.datumA,
+              datumPrejema: rec.datumPrejema,
+              mesecObracuna: rec.mesecObracuna,
+              vrstaDokumenta: rec.vrstaDokumenta,
+              podjetje: rec.podjetje,
+              sifraPodjetja: rec.sifraPodjetja,
+              stInterneFakture: rec.stInterneFakture,
+              stDobaviteljeveFakture: rec.stDobaviteljeveFakture,
+              naslovnik: rec.naslovnik,
+              vrstaStoritve: rec.vrstaStoritve,
+              neto: rec.neto,
+              ddv: rec.ddv,
+              bruto: rec.bruto,
+              placano: rec.placano,
+              zalozenaSredstva: rec.zalozenaSredstva,
+              fileExtension:
+                rec.fileExtension ||
+                extractSafeFileExtension(rec.originalFileName) ||
+                ".pdf",
+            },
+            confidence: {
+              datumPrejema: "high",
+              mesecObracuna: "high",
+              vrstaDokumenta: "high",
+              podjetje: "high",
+              sifraPodjetja: "high",
+              stInterneFakture: "high",
+              stDobaviteljeveFakture: "high",
+              naslovnik: "high",
+              vrstaStoritve: "high",
+              neto: "high",
+              ddv: "high",
+              bruto: "high",
+              placano: "high",
+              zalozenaSredstva: "high",
+            },
+            missingFields: [],
+            warnings: [],
+            dbId: rec.id,
+            localArchiveRelPath: rec.localArchiveRelPath,
+            archiveState: "saved",
+            archiveSummary: "Shranjeno lokalno",
+            archiveWarnings: [],
+            archivedOffDesk: true,
+          }));
+
+          if (hydrated.length > 0) {
+            setAllDocuments((prev) => {
+              const existingIds = new Set(prev.map((d) => d.metadata.id));
+              const toPrepend = hydrated.filter(
+                (h) => !existingIds.has(h.metadata.id)
+              );
+              return [...toPrepend, ...prev];
+            });
+          }
+          if (typeof data.nextId === "number" && data.nextId >= 1) {
+            persistedNextIdRef.current = Math.max(
+              persistedNextIdRef.current,
+              data.nextId
+            );
+            nextIdRef.current = Math.max(nextIdRef.current, data.nextId);
+          }
+        })
+        .catch(() => {});
+    };
+
+    const hydrateBrowserModeDocuments = () => {
+      const ledger = readBrowserLedger();
+      if (typeof ledger.nextId === "number" && ledger.nextId >= 1) {
+        persistedNextIdRef.current = Math.max(
+          persistedNextIdRef.current,
+          ledger.nextId
+        );
+        nextIdRef.current = Math.max(nextIdRef.current, ledger.nextId);
+      }
+
+      if (ledger.documents.length === 0) return;
+
+      const hydrated: WorkspaceDocument[] = ledger.documents.map((rec) => ({
+        uid: rec.id,
+        originalFileName: rec.originalFileName,
+        file: null,
+        fileBytes: null,
+        fileSizeBytes: rec.fileSizeBytes ?? null,
+        previewUrl: "",
+        status: "confirmed",
+        metadata: {
+          ...rec.metadata,
+          id: rec.docId,
+          fileExtension:
+            rec.metadata.fileExtension ||
+            extractSafeFileExtension(rec.originalFileName) ||
+            ".pdf",
+        },
+        confidence: {
+          datumPrejema: "high",
+          mesecObracuna: "high",
+          vrstaDokumenta: "high",
+          podjetje: "high",
+          sifraPodjetja: "high",
+          stInterneFakture: "high",
+          stDobaviteljeveFakture: "high",
+          naslovnik: "high",
+          vrstaStoritve: "high",
+          neto: "high",
+          ddv: "high",
+          bruto: "high",
+          placano: "high",
+          zalozenaSredstva: "high",
+        },
+        missingFields: [],
+        warnings: [],
+        dbId: null,
+        localArchiveRelPath: null,
+        archiveState: "saved",
+        archiveSummary: "Shranjeno v brskalniku",
+        archiveWarnings: [],
+        archivedOffDesk: rec.archivedOffDesk ?? true,
+      }));
+
+      setAllDocuments((prev) => {
+        const existingUids = new Set(prev.map((d) => d.uid));
+        const toPrepend = hydrated.filter((h) => !existingUids.has(h.uid));
+        return [...toPrepend, ...prev];
+      });
+
+      void (async () => {
+        for (const rec of ledger.documents) {
+          if (cancelled) return;
+          const stored = await getBrowserFileBytes(rec.id);
+          if (cancelled || !stored) continue;
+          const restoredFile = new File([stored.bytes.slice()], stored.fileName, {
+            type:
+              stored.mimeType || getMimeTypeForFileName(stored.fileName),
+          });
+          const restoredUrl = URL.createObjectURL(restoredFile);
+          urlsRef.current.add(restoredUrl);
+          setAllDocuments((prev) =>
+            prev.map((doc) => {
+              if (doc.uid !== rec.id) return doc;
+              if (doc.previewUrl.startsWith("blob:")) {
+                URL.revokeObjectURL(doc.previewUrl);
+                urlsRef.current.delete(doc.previewUrl);
+              }
+              return {
+                ...doc,
+                file: restoredFile,
+                fileBytes: stored.bytes,
+                fileSizeBytes: stored.bytes.byteLength,
+                previewUrl: restoredUrl,
+              };
+            })
+          );
+        }
+      })();
+    };
+
+    fetch("/api/auth/mode", { cache: "no-store" })
+      .then((res) => (res.ok ? res.json() : null))
+      .then(
+        (
+          modeData: {
+            authMode?: AuthMode;
+            storageMode?: StorageMode;
+            maxUploadMb?: number;
+          } | null
+        ) => {
+          if (cancelled) return;
+          const resolvedAuth: AuthMode =
+            modeData?.authMode === "code" ? "code" : "password";
+          const resolvedStorage: StorageMode =
+            modeData?.storageMode === "browser" ? "browser" : "local";
+          const resolvedMaxMb =
+            typeof modeData?.maxUploadMb === "number" &&
+            modeData.maxUploadMb > 0
+              ? modeData.maxUploadMb
+              : resolvedStorage === "browser"
+              ? 4
+              : MAX_PDF_SIZE_MB;
+
+          setAuthMode(resolvedAuth);
+          setStorageMode(resolvedStorage);
+          storageModeRef.current = resolvedStorage;
+          setMaxUploadMb(resolvedMaxMb);
+          maxUploadMbRef.current = resolvedMaxMb;
+
+          if (resolvedStorage === "browser") {
+            hydrateBrowserModeDocuments();
+          } else {
+            hydrateLocalModeDocuments();
+          }
+        }
+      )
+      .catch(() => {
+        if (cancelled) return;
+        hydrateLocalModeDocuments();
+      });
+
+    const activeUrls = urlsRef.current;
+    return () => {
+      cancelled = true;
+      for (const url of activeUrls) {
+        if (url.startsWith("blob:")) {
+          URL.revokeObjectURL(url);
+        }
+      }
+      activeUrls.clear();
+    };
+  }, []);
+
+  const refreshAiUsage = useCallback(
+    async (modelOverride?: AllowedGeminiModel) => {
+      try {
+        const targetModel = modelOverride ?? geminiModelRef.current;
+        const res = await fetch(
+          `/api/ai-usage?model=${encodeURIComponent(targetModel)}`
+        );
+        if (!res.ok) return;
+        const data = (await res.json()) as { usage?: AiUsageSnapshot };
+        if (data.usage) {
+          setAiUsage(data.usage);
+        }
+      } catch {
+        // Ignore usage refresh failures
+      }
+    },
+    []
+  );
+
+  const updateAiUsageSettings = useCallback(
+    async (patch: { dailyRequestLimit?: number | null; resetToday?: boolean }) => {
+      const res = await fetch("/api/ai-usage", {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          ...patch,
+          model: geminiModelRef.current,
+        }),
+      });
+      if (!res.ok) {
+        const data = (await res.json().catch(() => ({}))) as { error?: string };
+        throw new Error(data.error || "Shranjevanje omejitve porabe ni uspelo.");
+      }
+      const data = (await res.json()) as { usage?: AiUsageSnapshot };
+      if (data.usage) {
+        setAiUsage(data.usage);
+      }
+    },
+    []
+  );
+
+  const updateSettings = useCallback(
+    (next: SettingsState) => {
+      setStartingId(next.startingId);
+      setCompanies(next.companies);
+      setGeminiModel(next.geminiModel);
+      geminiModelRef.current = next.geminiModel;
+      setQueueSpeed(next.queueSpeed);
+      queueSpeedRef.current = next.queueSpeed;
+      try {
+        localStorage.setItem(SETTINGS_STORAGE_KEY, JSON.stringify(next));
+      } catch {
+        // Ignore storage errors
+      }
+      void refreshAiUsage(next.geminiModel);
+      if (allDocuments.length === 0) {
+        nextIdRef.current = Math.max(
+          persistedNextIdRef.current,
+          next.startingId
+        );
+      } else {
+        const maxExisting = allDocuments.reduce(
+          (max, doc) => Math.max(max, doc.metadata.id),
+          next.startingId - 1
+        );
+        nextIdRef.current = Math.max(
+          persistedNextIdRef.current,
+          next.startingId,
+          maxExisting + 1
+        );
+      }
+    },
+    [allDocuments, refreshAiUsage]
+  );
+
+  const updateFilenameRule = useCallback((next: FilenameRuleConfig) => {
+    const normalized: FilenameRuleConfig = {
+      ...next,
+      template: next.template.trim(),
+      aiInstruction: next.aiInstruction.trim(),
+      summary: next.summary.trim(),
+    };
+    setFilenameRule(normalized);
+    filenameRuleRef.current = normalized;
+    try {
+      localStorage.setItem(
+        FILENAME_RULE_STORAGE_KEY,
+        JSON.stringify(normalized)
+      );
+    } catch {
+      // Ignore storage errors
+    }
+  }, []);
+
+  const resetFilenameRule = useCallback(() => {
+    setFilenameRule(DEFAULT_FILENAME_RULE);
+    filenameRuleRef.current = DEFAULT_FILENAME_RULE;
+    try {
+      localStorage.removeItem(FILENAME_RULE_STORAGE_KEY);
+    } catch {
+      // Ignore storage errors
+    }
+  }, []);
+
+  const syncBrowserLedger = useCallback(
+    (docs: WorkspaceDocument[], minNextId?: number) => {
+      if (storageModeRef.current !== "browser") return;
+      const confirmedDocs = docs.filter((d) => d.status === "confirmed");
+      const maxDocId = confirmedDocs.reduce(
+        (max, d) => Math.max(max, d.metadata.id),
+        70000
+      );
+      const nextId = Math.max(
+        70001,
+        persistedNextIdRef.current,
+        nextIdRef.current,
+        minNextId ?? 70001,
+        maxDocId + 1
+      );
+      persistedNextIdRef.current = nextId;
+      nextIdRef.current = nextId;
+
+      const records: BrowserLedgerRecord[] = confirmedDocs.map((d) => ({
+        id: d.uid,
+        docId: d.metadata.id,
+        metadata: d.metadata,
+        originalFileName: d.originalFileName,
+        fileSizeBytes:
+          d.fileSizeBytes ??
+          d.fileBytes?.byteLength ??
+          d.file?.size ??
+          null,
+        archivedOffDesk: Boolean(d.archivedOffDesk),
+        confirmedAt: new Date().toISOString(),
+      }));
+      writeBrowserLedger(records, nextId);
+    },
+    []
+  );
+
+  const persistBrowserBytes = useCallback(
+    async (
+      uid: string,
+      fileName: string,
+      file: File | null,
+      fileBytes?: Uint8Array | null
+    ) => {
+      if (storageModeRef.current !== "browser") return;
+      let bytes = fileBytes ? fileBytes.slice() : null;
+      if (!bytes && file) {
+        try {
+          bytes = new Uint8Array(await file.arrayBuffer());
+        } catch {
+          bytes = null;
+        }
+      }
+      if (!bytes) return;
+      await saveBrowserFileBytes(
+        uid,
+        fileName,
+        file?.type || getMimeTypeForFileName(fileName),
+        bytes
+      );
+    },
+    []
+  );
+
+  const selectDocument = useCallback((uid: string) => {
+    const existing = allDocumentsRef.current.find((d) => d.uid === uid);
+    setAllDocuments((prev) =>
+      prev.some((d) => d.uid === uid && d.archivedOffDesk)
+        ? prev.map((d) =>
+            d.uid === uid ? { ...d, archivedOffDesk: false } : d
+          )
+        : prev
+    );
+    setSelectedUid(uid);
+
+    if (
+      storageModeRef.current === "browser" &&
+      existing &&
+      !existing.fileBytes &&
+      !existing.file
+    ) {
+      void getBrowserFileBytes(uid).then((stored) => {
+        if (!stored) return;
+        const restoredFile = new File([stored.bytes.slice()], stored.fileName, {
+          type: stored.mimeType || getMimeTypeForFileName(stored.fileName),
+        });
+        const restoredUrl = URL.createObjectURL(restoredFile);
+        urlsRef.current.add(restoredUrl);
+        setAllDocuments((prev) =>
+          prev.map((doc) => {
+            if (doc.uid !== uid) return doc;
+            if (doc.previewUrl.startsWith("blob:")) {
+              URL.revokeObjectURL(doc.previewUrl);
+              urlsRef.current.delete(doc.previewUrl);
+            }
+            return {
+              ...doc,
+              file: restoredFile,
+              fileBytes: stored.bytes,
+              fileSizeBytes: stored.bytes.byteLength,
+              previewUrl: restoredUrl,
+            };
+          })
+        );
+      });
+    }
+  }, []);
+
+  const setBatchReceiptDateIso = useCallback((isoDate: string) => {
+    if (!isoDateToSlovenianDate(isoDate)) return;
+    setBatchReceiptDateIsoState(isoDate);
+    batchReceiptDateIsoRef.current = isoDate;
+  }, []);
+
+  const setUseUniformBatchDate = useCallback((enabled: boolean) => {
+    setUseUniformBatchDateState(enabled);
+    useUniformBatchDateRef.current = enabled;
+  }, []);
+
+  const applyBatchDateToUnconfirmed = useCallback((): number => {
+    const batchDateSl =
+      isoDateToSlovenianDate(batchReceiptDateIsoRef.current) ||
+      getTodaySlovenianDate();
+    const dateFields = deriveDateFields(batchDateSl);
+    let updatedCount = 0;
+
+    setAllDocuments((prev) =>
+      prev.map((doc) => {
+        if (doc.archivedOffDesk || doc.status === "confirmed") return doc;
+        updatedCount += 1;
+        const nextMeta: DocumentMetadata = {
+          ...doc.metadata,
+          ...dateFields,
+        };
+        const remainingMissing = doc.missingFields.filter(
+          (f) => f !== "datumPrejema"
+        );
+        const filteredWarnings = doc.warnings.filter(
+          (w) =>
+            !w.startsWith("Datuma prejema") &&
+            !w.startsWith("Datuma na dokumentu")
+        );
+        const nextStatus =
+          doc.status === "queued" ||
+          doc.status === "processing" ||
+          doc.status === "error"
+            ? doc.status
+            : evaluateDocumentStatus(
+                nextMeta,
+                remainingMissing,
+                filteredWarnings,
+                false,
+                doc.uncertainFields ?? [],
+                doc.provider === "manual"
+              );
+        return {
+          ...doc,
+          metadata: nextMeta,
+          confidence: {
+            ...doc.confidence,
+            datumPrejema: "high",
+            mesecObracuna: "high",
+          },
+          missingFields: remainingMissing,
+          warnings: filteredWarnings,
+          status: nextStatus,
+        };
+      })
+    );
+
+    return updatedCount;
+  }, []);
+
+  const clearLinkedExcel = useCallback(() => {
+    setLinkedExcel(null);
+    setLinkedExcelError(null);
+  }, []);
+
+  const importExistingExcel = useCallback(
+    async (file: File): Promise<number | null> => {
+      setLinkedExcelError(null);
+
+      if (!file.name.toLowerCase().endsWith(".xlsx")) {
+        setLinkedExcelError("Dovoljene so izključno datoteke s končnico .xlsx.");
+        return null;
+      }
+      if (file.size === 0) {
+        setLinkedExcelError("Naložena Excel datoteka je prazna.");
+        return null;
+      }
+      if (storageModeRef.current === "browser") {
+        const maxBrowserBytes = maxUploadMbRef.current * 1024 * 1024;
+        if (file.size > maxBrowserBytes) {
+          setLinkedExcelError(
+            `Excel datoteka presega spletno omejitev ${maxUploadMbRef.current} MB.`
+          );
+          return null;
+        }
+      }
+      if (file.size > MAX_XLSX_SIZE_BYTES) {
+        setLinkedExcelError(
+          "Excel datoteka presega največjo dovoljeno velikost 15 MB."
+        );
+        return null;
+      }
+
+      setLinkingExcel(true);
+      try {
+        const formData = new FormData();
+        formData.append("file", file);
+
+        const response = await fetch("/api/import-excel-meta", {
+          method: "POST",
+          body: formData,
+        });
+
+        const payload = (await response.json().catch(() => ({}))) as {
+          error?: string;
+          fileName?: string;
+          sheetName?: string;
+          existingRows?: number;
+          maxId?: number | null;
+          nextId?: number;
+        };
+
+        if (!response.ok || typeof payload.nextId !== "number") {
+          throw new Error(
+            payload.error || "Obstoječe Excel datoteke ni bilo mogoče prebrati."
+          );
+        }
+
+        const nextId = payload.nextId;
+
+        setLinkedExcel({
+          file,
+          fileName: payload.fileName || file.name,
+          sheetName: payload.sheetName || "List1",
+          existingRows: payload.existingRows ?? 0,
+          maxId: payload.maxId ?? null,
+          nextId,
+        });
+
+        setStartingId(nextId);
+        try {
+          localStorage.setItem(
+            SETTINGS_STORAGE_KEY,
+            JSON.stringify({
+              startingId: nextId,
+              companies,
+              geminiModel: geminiModelRef.current,
+              queueSpeed: queueSpeedRef.current,
+            })
+          );
+        } catch {
+          // Ignore storage errors
+        }
+
+        setAllDocuments((prev) => {
+          let seq = nextId;
+          const mapped = prev.map((doc) => {
+            if (doc.archivedOffDesk || doc.status === "confirmed") return doc;
+            const assigned = seq;
+            seq += 1;
+            return {
+              ...doc,
+              metadata: {
+                ...doc.metadata,
+                id: assigned,
+              },
+            };
+          });
+          nextIdRef.current = seq;
+          return mapped;
+        });
+
+        return nextId;
+      } catch (err) {
+        setLinkedExcelError(
+          err instanceof Error
+            ? err.message
+            : "Napaka pri uvozu obstoječe Excel datoteke."
+        );
+        return null;
+      } finally {
+        setLinkingExcel(false);
+      }
+    },
+    [companies]
+  );
+
+  const syncQueueProgress = useCallback((active: boolean) => {
+    const effectiveDelay =
+      queueSpeedRef.current === "auto"
+        ? adaptiveDelayMsRef.current
+        : QUEUE_DELAY_BY_SPEED[queueSpeedRef.current] ?? 800;
+    setQueueProgress({
+      active,
+      total: batchTotalRef.current,
+      completed: batchCompletedRef.current,
+      pending: queueRef.current.length,
+      paused: queuePausedRef.current,
+      cooldownSeconds: cooldownSecondsRef.current,
+      currentDelayMs: effectiveDelay,
+      currentFileName: currentFileNameRef.current,
+    });
+  }, []);
+
+  const drainQueue = useCallback(async () => {
+    if (queueRunningRef.current) return;
+    queueRunningRef.current = true;
+    syncQueueProgress(true);
+
+    try {
+      while (queueRef.current.length > 0) {
+        while (queuePausedRef.current && queueRef.current.length > 0) {
+          currentFileNameRef.current = null;
+          syncQueueProgress(true);
+          await new Promise((resolve) => setTimeout(resolve, 250));
+        }
+        if (queueRef.current.length === 0) break;
+
+        const item = queueRef.current.shift();
+        if (!item) continue;
+        if (cancelledUidsRef.current.has(item.uid)) continue;
+
+        currentFileNameRef.current = item.file.name;
+        syncQueueProgress(true);
+
+        setAllDocuments((prev) =>
+          prev.map((doc) =>
+            doc.uid === item.uid
+              ? { ...doc, status: "processing", error: undefined }
+              : doc
+          )
+        );
+
+        try {
+          const retryCount = item.retryCount ?? 0;
+          const formData = new FormData();
+          const uploadFile = item.fileBytes
+            ? new File([item.fileBytes.slice()], item.file.name, {
+                type: item.file.type || getMimeTypeForFileName(item.file.name),
+                lastModified: item.file.lastModified,
+              })
+            : item.file;
+          formData.append("file", uploadFile);
+          formData.append("companies", JSON.stringify(companiesRef.current));
+          formData.append("model", item.modelOverride ?? geminiModelRef.current);
+          if (retryCount < 3) {
+            formData.append("allowRetry429", "1");
+          }
+          const currentRule = filenameRuleRef.current;
+          if (
+            currentRule.mode === "custom" &&
+            currentRule.aiInstruction.trim().length > 0
+          ) {
+            formData.append(
+              "customInstruction",
+              currentRule.aiInstruction.trim()
+            );
+          }
+
+          const response = await fetch("/api/extract", {
+            method: "POST",
+            body: formData,
+          });
+
+          if (!response.ok) {
+            const errData = (await response.json().catch(() => ({}))) as {
+              error?: string;
+              retryable?: boolean;
+              retryAfterSeconds?: number;
+            };
+
+            if (
+              (response.status === 429 || response.status === 503) &&
+              retryCount < 3
+            ) {
+              adaptiveDelayMsRef.current = Math.min(
+                20_000,
+                Math.max(4_000, adaptiveDelayMsRef.current * 2)
+              );
+              consecutiveSuccessRef.current = 0;
+              queueRef.current.unshift({
+                ...item,
+                retryCount: retryCount + 1,
+              });
+              setAllDocuments((prev) =>
+                prev.map((doc) =>
+                  doc.uid === item.uid ? { ...doc, status: "queued" } : doc
+                )
+              );
+
+              const waitSecs = Math.min(
+                30,
+                Math.max(5, errData.retryAfterSeconds ?? 15)
+              );
+              for (let s = waitSecs; s > 0; s--) {
+                if (
+                  queueRef.current.length === 0 ||
+                  cancelledUidsRef.current.has(item.uid)
+                ) {
+                  break;
+                }
+                cooldownSecondsRef.current = s;
+                syncQueueProgress(true);
+                await new Promise((resolve) => setTimeout(resolve, 1000));
+              }
+              cooldownSecondsRef.current = 0;
+              syncQueueProgress(true);
+              continue;
+            }
+
+            throw new Error(
+              errData.error || "Napaka pri branju dokumenta z AI."
+            );
+          }
+
+          const result = (await response.json()) as ExtractionResult;
+
+          if (!cancelledUidsRef.current.has(item.uid)) {
+            const batchDateSl =
+              isoDateToSlovenianDate(batchReceiptDateIsoRef.current) ||
+              getTodaySlovenianDate();
+            const enforceBatchDate = useUniformBatchDateRef.current;
+
+            setAllDocuments((prev) =>
+              prev.map((doc) => {
+                if (doc.uid !== item.uid) return doc;
+
+                const aiMissing = result.missingFields as Array<
+                  keyof DocumentMetadata
+                >;
+                const aiFoundValidDate =
+                  result.confidence.datumPrejema !== "low" &&
+                  !aiMissing.includes("datumPrejema") &&
+                  isValidSlovenianDate(result.fields.datumPrejema);
+
+                const resolvedDatumPrejema = enforceBatchDate
+                  ? batchDateSl
+                  : aiFoundValidDate
+                  ? result.fields.datumPrejema
+                  : batchDateSl;
+
+                const syncedDates = deriveDateFields(resolvedDatumPrejema);
+                const mergedMetadata: DocumentMetadata = {
+                  ...doc.metadata,
+                  ...result.fields,
+                  ...syncedDates,
+                  id: doc.metadata.id,
+                };
+
+                let missing: Array<keyof DocumentMetadata> = aiMissing.filter(
+                  (f) => f !== "datumPrejema"
+                );
+                let uncertainFields: Array<keyof DocumentMetadata> = (
+                  (result.uncertainFields ?? []) as Array<keyof DocumentMetadata>
+                ).filter((f) => !(enforceBatchDate && f === "datumPrejema"));
+                let warnings = result.warnings.filter(
+                  (w) => !w.startsWith("Datuma prejema")
+                );
+                const confidence = { ...result.confidence };
+
+                if (enforceBatchDate) {
+                  confidence.datumPrejema = "high";
+                  confidence.mesecObracuna = "high";
+                } else if (aiFoundValidDate) {
+                  confidence.datumPrejema = result.confidence.datumPrejema;
+                  confidence.mesecObracuna = "high";
+                } else {
+                  missing = [...missing, "datumPrejema"];
+                  confidence.datumPrejema = "low";
+                  warnings = [
+                    ...warnings,
+                    "Datuma na dokumentu ni bilo mogoče prebrati – uporabljen je datum prejema paketa.",
+                  ];
+                }
+
+                const nextStatus = evaluateDocumentStatus(
+                  mergedMetadata,
+                  missing,
+                  warnings,
+                  false,
+                  uncertainFields,
+                  result.provider === "manual"
+                );
+                return {
+                  ...doc,
+                  metadata: mergedMetadata,
+                  confidence,
+                  missingFields: missing,
+                  uncertainFields,
+                  hasHandwriting: Boolean(result.hasHandwriting),
+                  handwritingNote: result.handwritingNote ?? null,
+                  extractedTextPreview:
+                    result.extractedTextPreview ?? doc.extractedTextPreview ?? null,
+                  warnings,
+                  provider: result.provider,
+                  providerLabel: result.providerLabel,
+                  error: undefined,
+                  status: nextStatus,
+                };
+              })
+            );
+          }
+
+          batchCompletedRef.current += 1;
+          consecutiveSuccessRef.current += 1;
+          if (
+            queueSpeedRef.current === "auto" &&
+            consecutiveSuccessRef.current >= 3
+          ) {
+            adaptiveDelayMsRef.current = Math.max(
+              QUEUE_DELAY_BY_SPEED.auto,
+              Math.round(adaptiveDelayMsRef.current * 0.75)
+            );
+            consecutiveSuccessRef.current = 0;
+          }
+          syncQueueProgress(true);
+        } catch (err) {
+          batchCompletedRef.current += 1;
+          consecutiveSuccessRef.current = 0;
+          if (!cancelledUidsRef.current.has(item.uid)) {
+            const message =
+              err instanceof Error
+                ? err.message
+                : "Pri obdelavi datoteke je prišlo do napake.";
+            setAllDocuments((prev) =>
+              prev.map((doc) =>
+                doc.uid === item.uid
+                  ? {
+                      ...doc,
+                      status: "error",
+                      error: message,
+                      warnings: [message],
+                    }
+                  : doc
+              )
+            );
+          }
+          syncQueueProgress(true);
+        } finally {
+          void refreshAiUsage();
+        }
+
+        if (queueRef.current.length > 0) {
+          const delayMs =
+            queueSpeedRef.current === "auto"
+              ? adaptiveDelayMsRef.current
+              : QUEUE_DELAY_BY_SPEED[queueSpeedRef.current] ?? 800;
+          let elapsed = 0;
+          while (
+            elapsed < delayMs &&
+            queueRef.current.length > 0 &&
+            !queuePausedRef.current
+          ) {
+            const chunk = Math.min(200, delayMs - elapsed);
+            await new Promise((resolve) => setTimeout(resolve, chunk));
+            elapsed += chunk;
+          }
+        }
+      }
+    } finally {
+      queueRunningRef.current = false;
+      currentFileNameRef.current = null;
+      cooldownSecondsRef.current = 0;
+      if (queueRef.current.length === 0) {
+        batchTotalRef.current = 0;
+        batchCompletedRef.current = 0;
+        queuePausedRef.current = false;
+      }
+      syncQueueProgress(false);
+    }
+  }, [refreshAiUsage, syncQueueProgress]);
+
+  const pauseQueue = useCallback(() => {
+    queuePausedRef.current = true;
+    syncQueueProgress(queueRunningRef.current || queueRef.current.length > 0);
+  }, [syncQueueProgress]);
+
+  const resumeQueue = useCallback(() => {
+    queuePausedRef.current = false;
+    syncQueueProgress(queueRunningRef.current || queueRef.current.length > 0);
+    if (!queueRunningRef.current && queueRef.current.length > 0) {
+      void drainQueue();
+    }
+  }, [drainQueue, syncQueueProgress]);
+
+  const uploadFiles = useCallback(
+    async (files: File[]) => {
+      setUploadError(null);
+      const bufferedFiles: Array<{
+        file: File;
+        bytes: Uint8Array;
+        isEmpty: boolean;
+      }> = [];
+      const errors: string[] = [];
+
+      const maxUploadBytes = maxUploadMbRef.current * 1024 * 1024;
+      const isBrowserMode = storageModeRef.current === "browser";
+      const formatSizeError = (fileName: string, byteSize: number) => {
+        if (isBrowserMode) {
+          const sizeMb = (byteSize / (1024 * 1024))
+            .toFixed(1)
+            .replace(".", ",");
+          return `"${fileName}" (${sizeMb} MB) presega spletno omejitev ${maxUploadMbRef.current} MB na posamezno datoteko za AI branje. Datoteko stisnite ali razdelite.`;
+        }
+        return `"${fileName}" presega omejitev ${MAX_PDF_SIZE_MB} MB.`;
+      };
+
+      for (const file of files) {
+        const ext = extractSafeFileExtension(file.name);
+        if ((BLOCKED_EXECUTABLE_EXTENSIONS as readonly string[]).includes(ext)) {
+          errors.push(`"${file.name}" ni dovoljena izvršljiva datoteka (${ext}).`);
+          continue;
+        }
+        if (file.size > maxUploadBytes) {
+          errors.push(formatSizeError(file.name, file.size));
+          continue;
+        }
+        if (file.size === 0) {
+          errors.push(
+            `"${file.name}": Datoteka ima 0 bajtov (če ste jo povlekli neposredno iz ZIP arhiva, mapo najprej razpakirajte).`
+          );
+          bufferedFiles.push({
+            file,
+            bytes: new Uint8Array(0),
+            isEmpty: true,
+          });
+          continue;
+        }
+        try {
+          const rawBuf = await file.arrayBuffer();
+          const bytes = new Uint8Array(rawBuf);
+          if (bytes.byteLength > maxUploadBytes) {
+            errors.push(formatSizeError(file.name, bytes.byteLength));
+            continue;
+          }
+          if (bytes.byteLength === 0) {
+            errors.push(
+              `"${file.name}": Datoteka ima 0 bajtov (če ste jo povlekli neposredno iz ZIP arhiva, mapo najprej razpakirajte).`
+            );
+            bufferedFiles.push({
+              file,
+              bytes: new Uint8Array(0),
+              isEmpty: true,
+            });
+            continue;
+          }
+          const safeFile = new File([bytes.slice()], file.name, {
+            type: file.type || getMimeTypeForFileName(file.name),
+            lastModified: file.lastModified,
+          });
+          bufferedFiles.push({ file: safeFile, bytes, isEmpty: false });
+        } catch {
+          errors.push(
+            `"${file.name}": Datoteke ni bilo mogoče prebrati v pomnilnik (če ste jo povlekli iz ZIP arhiva, mapo najprej razpakirajte).`
+          );
+        }
+      }
+
+      if (errors.length > 0) {
+        setUploadError(errors.join(" "));
+      }
+      if (bufferedFiles.length === 0) return;
+
+      const batchDateSl =
+        isoDateToSlovenianDate(batchReceiptDateIsoRef.current) ||
+        getTodaySlovenianDate();
+      const initialDates = deriveDateFields(batchDateSl);
+      const defaultCompany =
+        companies.find((c) => c.code === "2") ??
+        companies[0] ??
+        DEFAULT_COMPANIES[0]!;
+
+      const staged = bufferedFiles.map(({ file, bytes, isEmpty }) => {
+        const uid = crypto.randomUUID();
+        const assignedId = nextIdRef.current++;
+        const previewUrl = URL.createObjectURL(file);
+        urlsRef.current.add(previewUrl);
+        const ext = extractSafeFileExtension(file.name) || ".pdf";
+        const isAiCapable =
+          !isEmpty &&
+          (isPdfFileName(file.name) ||
+            isImageFileName(file.name) ||
+            isTextExtractableFileName(file.name));
+
+        const manualWarnings = isEmpty
+          ? [
+              "Datoteka ima 0 bajtov (če ste jo povlekli neposredno iz ZIP arhiva, mapo najprej razpakirajte).",
+            ]
+          : !isAiCapable
+          ? [
+              "Tehnična datoteka (DWG) – AI branje ni mogoče, vnesite naslovnika in kratek opis.",
+            ]
+          : [];
+
+        const manualLabel = isEmpty
+          ? "Ročni vnos (prazna datoteka)"
+          : !isAiCapable
+          ? `Ročni vnos (${ext.slice(1).toUpperCase() || "datoteka"})`
+          : undefined;
+
+        const initialDoc: WorkspaceDocument = {
+          uid,
+          originalFileName: file.name,
+          file,
+          fileBytes: bytes,
+          fileSizeBytes: bytes.byteLength,
+          previewUrl,
+          status: isAiCapable ? "queued" : "manual",
+          provider: isAiCapable ? undefined : "manual",
+          providerLabel: manualLabel,
+          extractedTextPreview: null,
+          metadata: {
+            id: assignedId,
+            datumA: initialDates.datumA,
+            datumPrejema: initialDates.datumPrejema,
+            mesecObracuna: initialDates.mesecObracuna,
+            vrstaDokumenta: "POŠTA",
+            podjetje: defaultCompany.name,
+            sifraPodjetja: defaultCompany.code,
+            stInterneFakture: "",
+            stDobaviteljeveFakture: "",
+            naslovnik: "",
+            vrstaStoritve: "",
+            neto: null,
+            ddv: null,
+            bruto: null,
+            placano: "",
+            zalozenaSredstva: "",
+            fileExtension: ext,
+          },
+          confidence: { ...DEFAULT_CONFIDENCE },
+          missingFields: ["naslovnik", "vrstaStoritve"],
+          warnings: manualWarnings,
+        };
+        return { doc: initialDoc, bytes, isAiCapable };
+      });
+
+      const stagedDocs = staged.map((s) => s.doc);
+      setAllDocuments((prev) => [...prev, ...stagedDocs]);
+      setSelectedUid((prev) => prev ?? stagedDocs[0]?.uid ?? null);
+
+      const aiItems = staged.filter((s) => s.isAiCapable);
+      if (aiItems.length > 0) {
+        if (!queueRunningRef.current && queueRef.current.length === 0) {
+          batchTotalRef.current = 0;
+          batchCompletedRef.current = 0;
+        }
+
+        for (const item of aiItems) {
+          if (item.doc.file) {
+            queueRef.current.push({
+              uid: item.doc.uid,
+              file: item.doc.file,
+              fileBytes: item.bytes,
+            });
+            batchTotalRef.current += 1;
+          }
+        }
+        syncQueueProgress(true);
+        void drainQueue();
+      }
+    },
+    [companies, drainQueue, syncQueueProgress]
+  );
+
+  const reanalyzeDocument = useCallback(
+    async (
+      uid: string,
+      options?: { modelOverride?: AllowedGeminiModel }
+    ) => {
+      const target = allDocumentsRef.current.find((d) => d.uid === uid);
+      if (!target) return;
+      if (target.status === "queued" || target.status === "processing") return;
+
+      let targetFile = target.file;
+      let targetBytes = target.fileBytes ?? null;
+      if (!targetFile && !targetBytes && storageModeRef.current === "browser") {
+        const stored = await getBrowserFileBytes(uid);
+        if (stored) {
+          targetBytes = stored.bytes;
+          targetFile = new File([stored.bytes.slice()], stored.fileName, {
+            type: stored.mimeType || getMimeTypeForFileName(stored.fileName),
+          });
+        }
+      }
+      if (!targetFile && target.dbId && storageModeRef.current !== "browser") {
+        try {
+          const pdfRes = await fetch(
+            `/api/documents/${encodeURIComponent(target.dbId)}/pdf`
+          );
+          if (!pdfRes.ok) return;
+          const blob = await pdfRes.blob();
+          targetBytes = new Uint8Array(await blob.arrayBuffer());
+          targetFile = new File(
+            [targetBytes.slice()],
+            target.originalFileName || "dokument.pdf",
+            {
+              type:
+                blob.type ||
+                getMimeTypeForFileName(target.originalFileName || "dokument.pdf"),
+            }
+          );
+        } catch {
+          return;
+        }
+      }
+      if (!targetFile) return;
+      if (!targetBytes || targetBytes.byteLength === 0) {
+        try {
+          targetBytes = new Uint8Array(await targetFile.arrayBuffer());
+        } catch {
+          targetBytes = null;
+        }
+      }
+      const resolvedByteSize = targetBytes?.byteLength ?? targetFile.size;
+      if (
+        storageModeRef.current === "browser" &&
+        resolvedByteSize > maxUploadMbRef.current * 1024 * 1024
+      ) {
+        const errMsg = `Datoteka presega spletno omejitev ${maxUploadMbRef.current} MB na posamezno datoteko za AI branje.`;
+        setAllDocuments((prev) =>
+          prev.map((doc) =>
+            doc.uid === uid
+              ? {
+                  ...doc,
+                  status: "error",
+                  error: errMsg,
+                  warnings: [errMsg],
+                }
+              : doc
+          )
+        );
+        return;
+      }
+      if (
+        resolvedByteSize === 0 ||
+        (!isPdfFileName(targetFile.name) &&
+          !isImageFileName(targetFile.name) &&
+          !isTextExtractableFileName(targetFile.name))
+      ) {
+        return;
+      }
+      const resolvedFile: File = targetFile;
+      const resolvedBytes: Uint8Array | undefined = targetBytes ?? undefined;
+
+      cancelledUidsRef.current.delete(uid);
+      if (!queueRunningRef.current && queueRef.current.length === 0) {
+        batchTotalRef.current = 0;
+        batchCompletedRef.current = 0;
+      }
+      const existingQueued = queueRef.current.find((q) => q.uid === uid);
+      if (existingQueued) {
+        if (options?.modelOverride) {
+          existingQueued.modelOverride = options.modelOverride;
+        }
+        if (resolvedBytes) {
+          existingQueued.fileBytes = resolvedBytes;
+        }
+      } else {
+        queueRef.current.push({
+          uid: target.uid,
+          file: resolvedFile,
+          fileBytes: resolvedBytes,
+          modelOverride: options?.modelOverride,
+        });
+        batchTotalRef.current += 1;
+      }
+      syncQueueProgress(true);
+
+      setAllDocuments((prev) =>
+        prev.map((doc) =>
+          doc.uid === uid
+            ? {
+                ...doc,
+                file: resolvedFile,
+                fileBytes: resolvedBytes ?? doc.fileBytes ?? null,
+                status: "queued",
+                error: undefined,
+              }
+            : doc
+        )
+      );
+
+      void drainQueue();
+    },
+    [drainQueue, syncQueueProgress]
+  );
+
+  const updateDocumentMetadata = useCallback(
+    (uid: string, patch: Partial<DocumentMetadata>) => {
+      let updatedSnapshot: WorkspaceDocument[] | null = null;
+      let shouldSyncBrowser = false;
+
+      setAllDocuments((prev) => {
+        const next = prev.map((doc) => {
+          if (doc.uid !== uid) return doc;
+          const nextMeta: DocumentMetadata = {
+            ...doc.metadata,
+            ...patch,
+          };
+
+          if (patch.datumPrejema !== undefined) {
+            nextMeta.datumA = computeDatumA(patch.datumPrejema);
+            nextMeta.mesecObracuna = computeMesecObracuna(patch.datumPrejema);
+          }
+
+          if (patch.podjetje !== undefined) {
+            const matched = companies.find((c) => c.name === patch.podjetje);
+            if (matched) {
+              nextMeta.sifraPodjetja = matched.code;
+            }
+          }
+
+          if (
+            nextMeta.vrstaDokumenta === "POŠTA" ||
+            nextMeta.vrstaDokumenta === "DOPIS"
+          ) {
+            nextMeta.stInterneFakture = "";
+            nextMeta.stDobaviteljeveFakture = "";
+          } else if (
+            nextMeta.vrstaDokumenta === "P_RAČUN" &&
+            (patch.stDobaviteljeveFakture !== undefined ||
+              patch.vrstaDokumenta === "P_RAČUN") &&
+            (!doc.metadata.stInterneFakture.trim() ||
+              doc.metadata.stInterneFakture ===
+                doc.metadata.stDobaviteljeveFakture)
+          ) {
+            nextMeta.stInterneFakture = nextMeta.stDobaviteljeveFakture;
+          }
+
+          const ownCompanyNaslovnik = isOwnCompanyName(
+            nextMeta.naslovnik,
+            companies
+          );
+          const remainingMissing: Array<keyof DocumentMetadata> = [];
+          if (!isValidSlovenianDate(nextMeta.datumPrejema)) {
+            remainingMissing.push("datumPrejema");
+          }
+          if (!nextMeta.naslovnik.trim() || ownCompanyNaslovnik) {
+            remainingMissing.push("naslovnik");
+          }
+          if (
+            !isInvoiceType(nextMeta.vrstaDokumenta) &&
+            !nextMeta.vrstaStoritve.trim()
+          ) {
+            remainingMissing.push("vrstaStoritve");
+          }
+          if (
+            nextMeta.vrstaDokumenta === "P_RAČUN" &&
+            !nextMeta.stDobaviteljeveFakture.trim()
+          ) {
+            remainingMissing.push("stDobaviteljeveFakture");
+          }
+          if (
+            nextMeta.vrstaDokumenta === "I_RAČUN" &&
+            !nextMeta.stInterneFakture.trim()
+          ) {
+            remainingMissing.push("stInterneFakture");
+          }
+
+          const mathCheck = checkInvoiceMath(
+            nextMeta.neto,
+            nextMeta.ddv,
+            nextMeta.bruto
+          );
+          const filteredWarnings = doc.warnings.filter(
+            (w) =>
+              w !== OWN_COMPANY_RECIPIENT_WARNING &&
+              !w.startsWith("Opozorilo pri zneskih:") &&
+              !(
+                patch.datumPrejema !== undefined &&
+                isValidSlovenianDate(nextMeta.datumPrejema) &&
+                (w.startsWith("Datuma prejema") ||
+                  w.startsWith("Datuma na dokumentu"))
+              )
+          );
+          if (ownCompanyNaslovnik) {
+            filteredWarnings.push(OWN_COMPANY_RECIPIENT_WARNING);
+          }
+          if (!mathCheck.valid) {
+            filteredWarnings.push(
+              `Opozorilo pri zneskih: neto + DDV (${mathCheck.expectedBruto?.toFixed(2)} €) se ne ujema z bruto zneskom (${nextMeta.bruto?.toFixed(2)} €).`
+            );
+          }
+
+          const patchedKeys = Object.keys(patch) as Array<keyof DocumentMetadata>;
+          const remainingUncertain = (doc.uncertainFields ?? []).filter(
+            (f) => !patchedKeys.includes(f)
+          );
+
+          const nextConfidence = { ...doc.confidence };
+          for (const key of patchedKeys) {
+            if (key === "datumPrejema" || key === "datumA" || key === "mesecObracuna") {
+              if (isValidSlovenianDate(nextMeta.datumPrejema)) {
+                nextConfidence.datumPrejema = "high";
+                nextConfidence.mesecObracuna = "high";
+              }
+            } else if (key === "naslovnik") {
+              nextConfidence.naslovnik = ownCompanyNaslovnik ? "low" : "high";
+            } else if (key in nextConfidence) {
+              (nextConfidence as Record<string, "high" | "medium" | "low">)[key] =
+                "high";
+            }
+          }
+
+          const nextStatus = evaluateDocumentStatus(
+            nextMeta,
+            remainingMissing,
+            filteredWarnings,
+            doc.status === "confirmed",
+            remainingUncertain,
+            doc.provider === "manual"
+          );
+
+          if (
+            storageModeRef.current !== "browser" &&
+            doc.status === "confirmed" &&
+            doc.dbId &&
+            (patch.placano !== undefined || patch.zalozenaSredstva !== undefined)
+          ) {
+            void fetch(
+              `/api/documents/${encodeURIComponent(doc.dbId)}`,
+              {
+                method: "PATCH",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ metadata: nextMeta }),
+              }
+            ).catch(() => {});
+          }
+
+          if (
+            storageModeRef.current === "browser" &&
+            (doc.status === "confirmed" || nextStatus === "confirmed")
+          ) {
+            shouldSyncBrowser = true;
+          }
+
+          return {
+            ...doc,
+            metadata: nextMeta,
+            confidence: nextConfidence,
+            missingFields: remainingMissing,
+            uncertainFields: remainingUncertain,
+            warnings: filteredWarnings,
+            status: nextStatus,
+          };
+        });
+        updatedSnapshot = next;
+        return next;
+      });
+
+      if (shouldSyncBrowser && updatedSnapshot) {
+        syncBrowserLedger(updatedSnapshot);
+      }
+    },
+    [companies, syncBrowserLedger]
+  );
+
+  const persistConfirmedDocument = useCallback(
+    async (
+      uid: string,
+      file: File | null,
+      metadata: DocumentMetadata,
+      existingDbId?: string | null
+    ): Promise<{ ok: boolean; error?: string; warnings?: string[] }> => {
+      if (storageModeRef.current === "browser") {
+        const target = allDocumentsRef.current.find((d) => d.uid === uid);
+        if (target) {
+          await persistBrowserBytes(
+            uid,
+            target.originalFileName,
+            file ?? target.file,
+            target.fileBytes
+          );
+        }
+        setAllDocuments((prev) =>
+          prev.map((doc) =>
+            doc.uid === uid
+              ? {
+                  ...doc,
+                  dbId: null,
+                  localArchiveRelPath: null,
+                  archiveState: "saved",
+                  archiveSummary: "Shranjeno v brskalniku",
+                  archiveWarnings: [],
+                }
+              : doc
+          )
+        );
+        return { ok: true, warnings: [] };
+      }
+
+      try {
+        const rule = filenameRuleRef.current;
+        const hasCustomRule =
+          rule.mode === "custom" && rule.template.trim().length > 0;
+
+        let response: Response;
+        if (file) {
+          const formData = new FormData();
+          formData.append("file", file);
+          formData.append("document", JSON.stringify(metadata));
+          if (hasCustomRule) {
+            formData.append("filenameTemplate", rule.template.trim());
+            formData.append("filenameCaseStyle", rule.caseStyle);
+          }
+          response = await fetch("/api/documents", {
+            method: "POST",
+            body: formData,
+          });
+        } else if (existingDbId) {
+          response = await fetch(
+            `/api/documents/${encodeURIComponent(existingDbId)}`,
+            {
+              method: "PATCH",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({
+                metadata,
+                ...(hasCustomRule
+                  ? {
+                      filenameTemplate: rule.template.trim(),
+                      filenameCaseStyle: rule.caseStyle,
+                    }
+                  : {}),
+              }),
+            }
+          );
+        } else {
+          return {
+            ok: false,
+            error: "Datoteka za lokalno shranjevanje ni na voljo.",
+          };
+        }
+
+        const payload = (await response.json().catch(() => ({}))) as {
+          ok?: boolean;
+          id?: string | null;
+          document?: {
+            id?: string;
+            localArchiveRelPath?: string | null;
+          } | null;
+          localArchiveRelPath?: string | null;
+          nextId?: number;
+          warnings?: string[];
+          error?: string;
+        };
+
+        if (!response.ok || !payload.ok) {
+          const errorMessage =
+            payload.error || "Shranjevanje dokumenta na disk ni uspelo.";
+          setAllDocuments((prev) =>
+            prev.map((doc) =>
+              doc.uid === uid
+                ? {
+                    ...doc,
+                    localArchiveRelPath:
+                      payload.localArchiveRelPath ?? doc.localArchiveRelPath,
+                    archiveState: "warning",
+                    archiveSummary: "Lokalno shranjevanje ni uspelo",
+                    archiveWarnings: [errorMessage],
+                  }
+                : doc
+            )
+          );
+          return { ok: false, error: errorMessage };
+        }
+
+        const warnings = Array.isArray(payload.warnings)
+          ? payload.warnings
+          : [];
+        const savedId = payload.id ?? payload.document?.id ?? existingDbId ?? null;
+        const savedRelPath =
+          payload.localArchiveRelPath ??
+          payload.document?.localArchiveRelPath ??
+          null;
+
+        if (typeof payload.nextId === "number" && payload.nextId >= 1) {
+          persistedNextIdRef.current = Math.max(
+            persistedNextIdRef.current,
+            payload.nextId
+          );
+          nextIdRef.current = Math.max(nextIdRef.current, payload.nextId);
+        }
+
+        setAllDocuments((prev) =>
+          prev.map((doc) =>
+            doc.uid === uid
+              ? {
+                  ...doc,
+                  dbId: savedId,
+                  localArchiveRelPath: savedRelPath,
+                  archiveState: warnings.length > 0 ? "warning" : "saved",
+                  archiveSummary: file
+                    ? "Shranjeno lokalno"
+                    : "Posodobljeno lokalno",
+                  archiveWarnings: warnings,
+                }
+              : doc
+          )
+        );
+        return { ok: true, warnings };
+      } catch {
+        const networkError =
+          "Povezava s strežnikom za lokalno shranjevanje ni uspela.";
+        setAllDocuments((prev) =>
+          prev.map((doc) =>
+            doc.uid === uid
+              ? {
+                  ...doc,
+                  archiveState: "warning",
+                  archiveSummary: "Napaka pri lokalnem shranjevanju",
+                  archiveWarnings: [networkError],
+                }
+              : doc
+          )
+        );
+        return { ok: false, error: networkError };
+      }
+    },
+    [persistBrowserBytes]
+  );
+
+  const confirmDocument = useCallback(
+    (uid: string): { ok: boolean; error?: string } => {
+      const target = allDocumentsRef.current.find((d) => d.uid === uid);
+      if (!target) return { ok: false, error: "Dokument ni najden." };
+      if (target.status === "queued" || target.status === "processing") {
+        return {
+          ok: false,
+          error: "Dokument še ni pregledan, poskusite malo kasneje.",
+        };
+      }
+
+      const syncedDates = deriveDateFields(target.metadata.datumPrejema);
+      const normalizedCandidate: DocumentMetadata = {
+        ...target.metadata,
+        ...syncedDates,
+        naslovnik: target.metadata.naslovnik.trim().toUpperCase(),
+        vrstaStoritve: target.metadata.vrstaStoritve.trim().toUpperCase(),
+      };
+
+      const parsed = DocumentMetadataSchema.safeParse(normalizedCandidate);
+      if (!parsed.success) {
+        const firstIssue =
+          parsed.error.issues[0]?.message ?? "Preverite obvezna polja.";
+        return { ok: false, error: firstIssue };
+      }
+
+      const isBrowserMode = storageModeRef.current === "browser";
+      const updatedList = allDocumentsRef.current.map((doc) =>
+        doc.uid === uid
+          ? {
+              ...doc,
+              metadata: parsed.data,
+              missingFields: [],
+              uncertainFields: [],
+              status: "confirmed" as const,
+              dbId: isBrowserMode ? null : doc.dbId,
+              localArchiveRelPath: isBrowserMode
+                ? null
+                : doc.localArchiveRelPath,
+              archiveState: isBrowserMode
+                ? ("saved" as const)
+                : ("saving" as const),
+              archiveSummary: isBrowserMode
+                ? "Shranjeno v brskalniku"
+                : "Shranjujem lokalno...",
+              archiveWarnings: [],
+            }
+          : doc
+      );
+      setAllDocuments(updatedList);
+      if (isBrowserMode) {
+        syncBrowserLedger(updatedList, parsed.data.id + 1);
+        void persistBrowserBytes(
+          uid,
+          target.originalFileName,
+          target.file,
+          target.fileBytes
+        );
+      } else {
+        void persistConfirmedDocument(
+          uid,
+          target.file,
+          parsed.data,
+          target.dbId
+        );
+      }
+
+      const nextUnconfirmed = updatedList.find(
+        (doc) =>
+          doc.uid !== uid &&
+          !doc.archivedOffDesk &&
+          doc.status !== "confirmed"
+      );
+      if (nextUnconfirmed) {
+        setSelectedUid(nextUnconfirmed.uid);
+      }
+
+      return { ok: true };
+    },
+    [persistBrowserBytes, persistConfirmedDocument, syncBrowserLedger]
+  );
+
+  const dismissBulkConfirmSummary = useCallback(() => {
+    if (bulkConfirmLockRef.current) return;
+    setBulkConfirmState(null);
+  }, []);
+
+  const confirmAllDocuments = useCallback(
+    async (options?: { onlyComplete?: boolean }) => {
+      if (bulkConfirmLockRef.current) return;
+
+      const onlyComplete = options?.onlyComplete === true;
+      const candidates = allDocumentsRef.current.filter(
+        (d) =>
+          !d.archivedOffDesk &&
+          d.status !== "confirmed" &&
+          d.status !== "queued" &&
+          d.status !== "processing" &&
+          (!onlyComplete || getDocumentAttentionReason(d, companiesRef.current) === null)
+      );
+      if (candidates.length === 0) return;
+
+    bulkConfirmLockRef.current = true;
+    const errors: BulkConfirmErrorItem[] = [];
+    let succeeded = 0;
+    let failed = 0;
+
+    setBulkConfirmState({
+      running: true,
+      current: 0,
+      total: candidates.length,
+      succeeded: 0,
+      failed: 0,
+      errors: [],
+    });
+
+    try {
+      for (let idx = 0; idx < candidates.length; idx++) {
+        const snapshot = candidates[idx]!;
+        const currentDoc =
+          allDocumentsRef.current.find((d) => d.uid === snapshot.uid) ??
+          snapshot;
+
+        setBulkConfirmState({
+          running: true,
+          current: idx + 1,
+          total: candidates.length,
+          succeeded,
+          failed,
+          errors: [...errors],
+        });
+
+        const syncedDates = deriveDateFields(currentDoc.metadata.datumPrejema);
+        const normalizedCandidate: DocumentMetadata = {
+          ...currentDoc.metadata,
+          ...syncedDates,
+          naslovnik: currentDoc.metadata.naslovnik.trim().toUpperCase(),
+          vrstaStoritve: currentDoc.metadata.vrstaStoritve.trim().toUpperCase(),
+        };
+
+        const parsed = DocumentMetadataSchema.safeParse(normalizedCandidate);
+        if (!parsed.success) {
+          failed += 1;
+          errors.push({
+            id: currentDoc.metadata.id,
+            fileName: currentDoc.originalFileName,
+            reason:
+              parsed.error.issues[0]?.message ?? "Preverite obvezna polja.",
+          });
+          setBulkConfirmState({
+            running: true,
+            current: idx + 1,
+            total: candidates.length,
+            succeeded,
+            failed,
+            errors: [...errors],
+          });
+          continue;
+        }
+
+        const isBrowserMode = storageModeRef.current === "browser";
+        let latestList: WorkspaceDocument[] | null = null;
+
+        setAllDocuments((prev) => {
+          const next = prev.map((doc) =>
+            doc.uid === currentDoc.uid
+              ? {
+                  ...doc,
+                  metadata: parsed.data,
+                  missingFields: [],
+                  uncertainFields: [],
+                  status: "confirmed" as const,
+                  dbId: isBrowserMode ? null : doc.dbId,
+                  localArchiveRelPath: isBrowserMode
+                    ? null
+                    : doc.localArchiveRelPath,
+                  archiveState: isBrowserMode
+                    ? ("saved" as const)
+                    : ("saving" as const),
+                  archiveSummary: isBrowserMode
+                    ? "Shranjeno v brskalniku"
+                    : "Shranjujem lokalno...",
+                  archiveWarnings: [],
+                }
+              : doc
+          );
+          latestList = next;
+          return next;
+        });
+
+        if (isBrowserMode) {
+          if (latestList) {
+            syncBrowserLedger(latestList, parsed.data.id + 1);
+          }
+          await persistBrowserBytes(
+            currentDoc.uid,
+            currentDoc.originalFileName,
+            currentDoc.file,
+            currentDoc.fileBytes
+          );
+          succeeded += 1;
+        } else {
+          const persistRes = await persistConfirmedDocument(
+            currentDoc.uid,
+            currentDoc.file,
+            parsed.data,
+            currentDoc.dbId
+          );
+
+          if (!persistRes.ok) {
+            const reason =
+              persistRes.error || "Shranjevanje dokumenta na disk ni uspelo.";
+            failed += 1;
+            errors.push({
+              id: currentDoc.metadata.id,
+              fileName: currentDoc.originalFileName,
+              reason,
+            });
+            setAllDocuments((prev) =>
+              prev.map((doc) =>
+                doc.uid === currentDoc.uid
+                  ? {
+                      ...doc,
+                      status: evaluateDocumentStatus(
+                        parsed.data,
+                        [],
+                        [reason],
+                        false,
+                        [],
+                        currentDoc.provider === "manual"
+                      ),
+                    }
+                  : doc
+              )
+            );
+          } else {
+            succeeded += 1;
+          }
+        }
+
+        setBulkConfirmState({
+          running: true,
+          current: idx + 1,
+          total: candidates.length,
+          succeeded,
+          failed,
+          errors: [...errors],
+        });
+      }
+    } finally {
+      bulkConfirmLockRef.current = false;
+      setBulkConfirmState({
+        running: false,
+        current: candidates.length,
+        total: candidates.length,
+        succeeded,
+        failed,
+        errors,
+      });
+    }
+  }, [persistBrowserBytes, persistConfirmedDocument, syncBrowserLedger]);
+
+  const downloadWorkspaceZip = useCallback(async () => {
+    setZipExportError(null);
+    const readyDocs = allDocumentsRef.current.filter(
+      (d) =>
+        !d.archivedOffDesk &&
+        d.status !== "queued" &&
+        d.status !== "processing"
+    );
+    if (readyDocs.length === 0) {
+      setZipExportError(
+        "Na Delovni mizi ni obdelanih dokumentov za ZIP prenos."
+      );
+      return;
+    }
+
+    setZipExporting(true);
+    try {
+      const entries: ZipDocumentEntry[] = [];
+
+      for (const doc of readyDocs) {
+        let bytes: Uint8Array | null = doc.fileBytes ? doc.fileBytes.slice() : null;
+
+        if (!bytes && doc.file) {
+          bytes = new Uint8Array(await doc.file.arrayBuffer());
+        }
+
+        if (!bytes && storageModeRef.current === "browser") {
+          const stored = await getBrowserFileBytes(doc.uid);
+          if (stored) {
+            bytes = stored.bytes;
+          }
+        }
+
+        if (!bytes && doc.dbId && storageModeRef.current !== "browser") {
+          const res = await fetch(
+            `/api/documents/${encodeURIComponent(doc.dbId)}/pdf`
+          );
+          if (!res.ok) {
+            throw new Error(
+              `Datoteka za dokument #${doc.metadata.id} ni na voljo.`
+            );
+          }
+          bytes = new Uint8Array(await res.arrayBuffer());
+        }
+
+        if (!bytes) {
+          throw new Error(
+            `Datoteka za dokument #${doc.metadata.id} ni na voljo za prenos.`
+          );
+        }
+
+        const resolvedExt =
+          doc.metadata.fileExtension ||
+          extractSafeFileExtension(doc.originalFileName) ||
+          ".pdf";
+
+        entries.push({
+          document: {
+            ...doc.metadata,
+            fileExtension: resolvedExt,
+          },
+          originalFileName: doc.originalFileName,
+          bytes,
+        });
+      }
+
+      const activeOptions = getActiveFilenameOptions(filenameRuleRef.current);
+      const { zip } = buildRenamedZipArchive(entries, activeOptions);
+      const zipBlob = await zip.generateAsync({
+        type: "blob",
+        compression: "DEFLATE",
+        compressionOptions: { level: 6 },
+      });
+
+      const batchDateSl =
+        isoDateToSlovenianDate(batchReceiptDateIsoRef.current) ||
+        getTodaySlovenianDate();
+      const downloadName = `INPRO_GROUP_preimenovani_${batchDateSl}.zip`;
+
+      const url = URL.createObjectURL(zipBlob);
+      const anchor = document.createElement("a");
+      anchor.href = url;
+      anchor.download = downloadName;
+      document.body.appendChild(anchor);
+      anchor.click();
+      anchor.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 1500);
+    } catch (err) {
+      setZipExportError(
+        err instanceof Error
+          ? err.message
+          : "Prenos preimenovanih datotek v ZIP arhivu ni uspel."
+      );
+    } finally {
+      setZipExporting(false);
+    }
+  }, []);
+
+  const removeDocument = useCallback(
+    (uid: string) => {
+      const targetToDelete = allDocumentsRef.current.find((d) => d.uid === uid);
+      const isBrowserMode = storageModeRef.current === "browser";
+      if (isBrowserMode) {
+        void deleteBrowserFileBytes(uid);
+      } else if (targetToDelete?.dbId) {
+        void fetch(
+          `/api/documents/${encodeURIComponent(targetToDelete.dbId)}`,
+          { method: "DELETE" }
+        ).catch(() => {});
+      }
+
+      cancelledUidsRef.current.add(uid);
+      queueRef.current = queueRef.current.filter((item) => item.uid !== uid);
+      let nextSnapshot: WorkspaceDocument[] | null = null;
+      setAllDocuments((prev) => {
+        const target = prev.find((d) => d.uid === uid);
+        if (target && target.previewUrl.startsWith("blob:")) {
+          URL.revokeObjectURL(target.previewUrl);
+          urlsRef.current.delete(target.previewUrl);
+        }
+        const next = prev.filter((d) => d.uid !== uid);
+        nextSnapshot = next;
+        setSelectedUid((currentSelected) => {
+          if (currentSelected !== uid) return currentSelected;
+          return next.find((d) => !d.archivedOffDesk)?.uid ?? null;
+        });
+        return next;
+      });
+      if (isBrowserMode && nextSnapshot) {
+        syncBrowserLedger(nextSnapshot);
+      }
+    },
+    [syncBrowserLedger]
+  );
+
+  const clearConfirmedFromDesk = useCallback((): number => {
+    let clearedCount = 0;
+    const remainingDeskUids: string[] = [];
+    const isBrowserMode = storageModeRef.current === "browser";
+    let nextSnapshot: WorkspaceDocument[] | null = null;
+
+    setAllDocuments((prev) => {
+      const next = prev.map((doc) => {
+        if (doc.archivedOffDesk) return doc;
+        if (doc.status === "confirmed") {
+          clearedCount += 1;
+          if (isBrowserMode) {
+            return {
+              ...doc,
+              archivedOffDesk: true,
+            };
+          }
+          if (doc.previewUrl.startsWith("blob:")) {
+            URL.revokeObjectURL(doc.previewUrl);
+            urlsRef.current.delete(doc.previewUrl);
+          }
+          return {
+            ...doc,
+            file: null,
+            fileBytes: null,
+            extractedTextPreview: null,
+            previewUrl: doc.dbId
+              ? `/api/documents/${encodeURIComponent(doc.dbId)}/pdf`
+              : "",
+            archivedOffDesk: true,
+          };
+        }
+        remainingDeskUids.push(doc.uid);
+        return doc;
+      });
+      nextSnapshot = next;
+      return next;
+    });
+
+    if (isBrowserMode && nextSnapshot) {
+      syncBrowserLedger(nextSnapshot);
+    }
+
+    setSelectedUid((currentSelected) => {
+      if (currentSelected && remainingDeskUids.includes(currentSelected)) {
+        return currentSelected;
+      }
+      return remainingDeskUids[0] ?? null;
+    });
+
+    if (!bulkConfirmLockRef.current) {
+      setBulkConfirmState(null);
+    }
+
+    return clearedCount;
+  }, [syncBrowserLedger]);
+
+  const clearAllDocuments = useCallback(() => {
+    queueRef.current = [];
+    queuePausedRef.current = false;
+    batchTotalRef.current = 0;
+    batchCompletedRef.current = 0;
+    cooldownSecondsRef.current = 0;
+    currentFileNameRef.current = null;
+    syncQueueProgress(false);
+
+    let maxConfirmedId = persistedNextIdRef.current - 1;
+    const isBrowserMode = storageModeRef.current === "browser";
+    let nextSnapshot: WorkspaceDocument[] | null = null;
+
+    setAllDocuments((prev) => {
+      const next: WorkspaceDocument[] = [];
+      for (const doc of prev) {
+        if (doc.archivedOffDesk) {
+          if (doc.status === "confirmed") {
+            maxConfirmedId = Math.max(maxConfirmedId, doc.metadata.id);
+          }
+          next.push(doc);
+          continue;
+        }
+
+        if (doc.status === "confirmed") {
+          maxConfirmedId = Math.max(maxConfirmedId, doc.metadata.id);
+          if (isBrowserMode) {
+            next.push({
+              ...doc,
+              archivedOffDesk: true,
+            });
+          } else {
+            if (doc.previewUrl.startsWith("blob:")) {
+              URL.revokeObjectURL(doc.previewUrl);
+              urlsRef.current.delete(doc.previewUrl);
+            }
+            next.push({
+              ...doc,
+              file: null,
+              fileBytes: null,
+              extractedTextPreview: null,
+              previewUrl: doc.dbId
+                ? `/api/documents/${encodeURIComponent(doc.dbId)}/pdf`
+                : "",
+              archivedOffDesk: true,
+            });
+          }
+        } else {
+          if (doc.previewUrl.startsWith("blob:")) {
+            URL.revokeObjectURL(doc.previewUrl);
+            urlsRef.current.delete(doc.previewUrl);
+          }
+          cancelledUidsRef.current.add(doc.uid);
+        }
+      }
+      nextSnapshot = next;
+      return next;
+    });
+
+    if (isBrowserMode && nextSnapshot) {
+      syncBrowserLedger(nextSnapshot);
+    }
+
+    setSelectedUid(null);
+    setUploadError(null);
+    setZipExportError(null);
+    if (!bulkConfirmLockRef.current) {
+      setBulkConfirmState(null);
+    }
+    nextIdRef.current = Math.max(
+      persistedNextIdRef.current,
+      linkedExcel ? linkedExcel.nextId : startingId,
+      maxConfirmedId + 1
+    );
+  }, [linkedExcel, startingId, syncBrowserLedger, syncQueueProgress]);
+
+  const archiveClearLedger = useCallback(async (): Promise<ArchiveClearResponse> => {
+    if (storageModeRef.current === "browser") {
+      const confirmedDocs = allDocumentsRef.current.filter(
+        (d) => d.status === "confirmed"
+      );
+      const clearedCount = confirmedDocs.length;
+      const maxConfirmedId = confirmedDocs.reduce(
+        (max, d) => Math.max(max, d.metadata.id),
+        70000
+      );
+      const preservedNextId = Math.max(
+        70001,
+        persistedNextIdRef.current,
+        nextIdRef.current,
+        maxConfirmedId + 1
+      );
+
+      persistedNextIdRef.current = preservedNextId;
+      nextIdRef.current = preservedNextId;
+      setStartingId(preservedNextId);
+
+      writeBrowserLedger([], preservedNextId);
+      await clearAllBrowserFileBytes();
+
+      try {
+        localStorage.setItem(
+          SETTINGS_STORAGE_KEY,
+          JSON.stringify({
+            startingId: preservedNextId,
+            companies: companiesRef.current,
+            geminiModel: geminiModelRef.current,
+            queueSpeed: queueSpeedRef.current,
+          })
+        );
+      } catch {
+        // Ignore storage errors
+      }
+
+      const remainingDeskUids: string[] = [];
+      setAllDocuments((prev) =>
+        prev.filter((doc) => {
+          if (doc.status === "confirmed") {
+            if (doc.previewUrl.startsWith("blob:")) {
+              URL.revokeObjectURL(doc.previewUrl);
+              urlsRef.current.delete(doc.previewUrl);
+            }
+            return false;
+          }
+          if (!doc.archivedOffDesk) {
+            remainingDeskUids.push(doc.uid);
+          }
+          return true;
+        })
+      );
+
+      setSelectedUid((currentSelected) => {
+        if (currentSelected && remainingDeskUids.includes(currentSelected)) {
+          return currentSelected;
+        }
+        return remainingDeskUids[0] ?? null;
+      });
+
+      return {
+        ok: true,
+        clearedCount,
+        nextId: preservedNextId,
+        backupFileName: "",
+        backupRelPath: "",
+      };
+    }
+
+    try {
+      const response = await fetch("/api/documents/archive-clear", {
+        method: "POST",
+      });
+      const payload = (await response.json().catch(() => ({}))) as ArchiveClearResponse;
+      if (!response.ok || !payload.ok) {
+        return {
+          ok: false,
+          error:
+            payload.error ||
+            "Varnostno arhiviranje in praznjenje tabele ni uspelo.",
+        };
+      }
+
+      const nextId =
+        typeof payload.nextId === "number" && payload.nextId >= 1
+          ? payload.nextId
+          : persistedNextIdRef.current;
+
+      persistedNextIdRef.current = nextId;
+      nextIdRef.current = Math.max(nextIdRef.current, nextId);
+      setStartingId(nextId);
+
+      try {
+        localStorage.setItem(
+          SETTINGS_STORAGE_KEY,
+          JSON.stringify({
+            startingId: nextId,
+            companies: companiesRef.current,
+            geminiModel: geminiModelRef.current,
+            queueSpeed: queueSpeedRef.current,
+          })
+        );
+      } catch {
+        // Ignore storage errors
+      }
+
+      const remainingDeskUids: string[] = [];
+      setAllDocuments((prev) =>
+        prev.filter((doc) => {
+          if (doc.status === "confirmed") {
+            if (doc.previewUrl.startsWith("blob:")) {
+              URL.revokeObjectURL(doc.previewUrl);
+              urlsRef.current.delete(doc.previewUrl);
+            }
+            return false;
+          }
+          if (!doc.archivedOffDesk) {
+            remainingDeskUids.push(doc.uid);
+          }
+          return true;
+        })
+      );
+
+      setSelectedUid((currentSelected) => {
+        if (currentSelected && remainingDeskUids.includes(currentSelected)) {
+          return currentSelected;
+        }
+        return remainingDeskUids[0] ?? null;
+      });
+
+      return payload;
+    } catch {
+      return {
+        ok: false,
+        error: "Povezava s strežnikom za praznjenje evidence ni uspela.",
+      };
+    }
+  }, []);
+
+  const documents = useMemo(
+    () => allDocuments.filter((d) => !d.archivedOffDesk),
+    [allDocuments]
+  );
+
+  const selectedDocument = useMemo(
+    () =>
+      allDocuments.find((d) => d.uid === selectedUid && !d.archivedOffDesk) ??
+      null,
+    [allDocuments, selectedUid]
+  );
+
+  const confirmedDocuments = useMemo(
+    () => allDocuments.filter((d) => d.status === "confirmed"),
+    [allDocuments]
+  );
+
+  const batchReceiptDateSlovenian = useMemo(
+    () =>
+      isoDateToSlovenianDate(batchReceiptDateIso) || getTodaySlovenianDate(),
+    [batchReceiptDateIso]
+  );
+
+  const value = useMemo(
+    () => ({
+      documents,
+      selectedUid,
+      selectedDocument,
+      confirmedDocuments,
+      startingId,
+      companies,
+      geminiModel,
+      queueSpeed,
+      aiInfo,
+      aiUsage,
+      refreshAiUsage,
+      updateAiUsageSettings,
+      archiveInfo,
+      storageMode,
+      authMode,
+      maxUploadMb,
+      userEmail,
+      uploadError,
+      setUploadError,
+      linkedExcel,
+      linkingExcel,
+      linkedExcelError,
+      setLinkedExcelError,
+      importExistingExcel,
+      clearLinkedExcel,
+      batchReceiptDateIso,
+      batchReceiptDateSlovenian,
+      useUniformBatchDate,
+      setBatchReceiptDateIso,
+      setUseUniformBatchDate,
+      applyBatchDateToUnconfirmed,
+      selectDocument,
+      uploadFiles,
+      reanalyzeDocument,
+      updateDocumentMetadata,
+      confirmDocument,
+      bulkConfirmState,
+      confirmAllDocuments,
+      dismissBulkConfirmSummary,
+      zipExporting,
+      zipExportError,
+      setZipExportError,
+      downloadWorkspaceZip,
+      removeDocument,
+      clearConfirmedFromDesk,
+      clearAllDocuments,
+      archiveClearLedger,
+      updateSettings,
+      filenameRule,
+      updateFilenameRule,
+      resetFilenameRule,
+      queueProgress,
+      pauseQueue,
+      resumeQueue,
+    }),
+    [
+      documents,
+      selectedUid,
+      selectedDocument,
+      confirmedDocuments,
+      startingId,
+      companies,
+      geminiModel,
+      queueSpeed,
+      aiInfo,
+      aiUsage,
+      refreshAiUsage,
+      updateAiUsageSettings,
+      archiveInfo,
+      storageMode,
+      authMode,
+      maxUploadMb,
+      userEmail,
+      uploadError,
+      linkedExcel,
+      linkingExcel,
+      linkedExcelError,
+      importExistingExcel,
+      clearLinkedExcel,
+      batchReceiptDateIso,
+      batchReceiptDateSlovenian,
+      useUniformBatchDate,
+      setBatchReceiptDateIso,
+      setUseUniformBatchDate,
+      applyBatchDateToUnconfirmed,
+      selectDocument,
+      uploadFiles,
+      reanalyzeDocument,
+      updateDocumentMetadata,
+      confirmDocument,
+      bulkConfirmState,
+      confirmAllDocuments,
+      dismissBulkConfirmSummary,
+      zipExporting,
+      zipExportError,
+      downloadWorkspaceZip,
+      removeDocument,
+      clearConfirmedFromDesk,
+      clearAllDocuments,
+      archiveClearLedger,
+      updateSettings,
+      filenameRule,
+      updateFilenameRule,
+      resetFilenameRule,
+      queueProgress,
+      pauseQueue,
+      resumeQueue,
+    ]
+  );
+
+  return (
+    <DocumentStoreContext.Provider value={value}>
+      {children}
+    </DocumentStoreContext.Provider>
+  );
+}
+
+export function useDocumentStore(): DocumentStoreContextValue {
+  const ctx = useContext(DocumentStoreContext);
+  if (!ctx) {
+    throw new Error(
+      "useDocumentStore mora biti uporabljen znotraj DocumentStoreProvider."
+    );
+  }
+  return ctx;
+}

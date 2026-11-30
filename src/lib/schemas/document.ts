@@ -1,0 +1,766 @@
+import { z } from "zod";
+
+export const VRSTE_DOKUMENTOV = [
+  "POŠTA",
+  "DOPIS",
+  "P_RAČUN",
+  "I_RAČUN",
+] as const;
+
+export type VrstaDokumenta = (typeof VRSTE_DOKUMENTOV)[number];
+
+export const PLACANO_VALUES = ["", "plačano"] as const;
+export type PlacanoValue = (typeof PLACANO_VALUES)[number];
+
+export const ZALOZENA_VALUES = ["", "založena sredstva"] as const;
+export type ZalozenaValue = (typeof ZALOZENA_VALUES)[number];
+
+export interface CompanyOption {
+  code: string;
+  name: string;
+  aliases: string[];
+}
+
+export const CompanyOptionSchema = z.object({
+  code: z.string().trim().min(1, "Šifra podjetja je obvezna.").max(16),
+  name: z.string().trim().min(1, "Ime podjetja je obvezno.").max(120),
+  aliases: z.array(z.string().trim().max(120)).default([]),
+});
+
+export const DEFAULT_COMPANIES: CompanyOption[] = [
+  {
+    code: "2",
+    name: "INPRO GROUP D.O.O.",
+    aliases: [
+      "INPRO GROUP",
+      "INPRO GROUP DOO",
+      "INPRO 22 D.O.O.",
+      "INPRO 22",
+      "INPRO 22 DOO",
+      "PROJEKTIVA 26 D.O.O.",
+    ],
+  },
+  {
+    code: "4",
+    name: "INOVATIVNO PROJEKTIRANJE 22",
+    aliases: ["PROJEKTIVA STUDIO 26"],
+  },
+  {
+    code: "5",
+    name: "INOVATIVNO PROJEKTIRANJE 22, SLO",
+    aliases: ["INPRO 22 SLO"],
+  },
+];
+
+const LEGACY_CODE_2_NAMES = new Set([
+  "INPRO 22 D.O.O.",
+  "INPRO 22 D.O.O",
+  "INPRO 22",
+  "INPRO 22 DOO",
+]);
+
+/**
+ * Samodejno posodobi shranjeni šifrant podjetij za šifro "2" iz starega naziva INPRO 22 D.O.O.
+ * v INPRO GROUP D.O.O. ter dopolni stare vzdevke za prepoznavo starejših dokumentov.
+ */
+export function migrateCompaniesRegistry(
+  companies: CompanyOption[]
+): { companies: CompanyOption[]; migrated: boolean } {
+  if (!Array.isArray(companies) || companies.length === 0) {
+    return { companies: DEFAULT_COMPANIES, migrated: true };
+  }
+
+  const defaultCode2 = DEFAULT_COMPANIES[0]!;
+  let migrated = false;
+
+  const nextCompanies = companies.map((company) => {
+    if (company.code.trim() !== "2") {
+      return company;
+    }
+
+    const upperName = company.name.trim().toUpperCase();
+    const isLegacyName = LEGACY_CODE_2_NAMES.has(upperName);
+    const isCurrentName = upperName === defaultCode2.name.toUpperCase();
+    if (!isLegacyName && !isCurrentName) {
+      return company;
+    }
+
+    const seenUpper = new Set<string>([defaultCode2.name.toUpperCase()]);
+    const mergedAliases: string[] = [];
+    for (const candidate of [
+      ...defaultCode2.aliases,
+      ...(Array.isArray(company.aliases) ? company.aliases : []),
+    ]) {
+      const trimmed = candidate.trim();
+      const upper = trimmed.toUpperCase();
+      if (!trimmed || seenUpper.has(upper)) continue;
+      seenUpper.add(upper);
+      mergedAliases.push(trimmed);
+    }
+
+    const aliasesChanged =
+      mergedAliases.length !== (company.aliases?.length ?? 0) ||
+      mergedAliases.some(
+        (alias, idx) => alias !== (company.aliases?.[idx] ?? "")
+      );
+
+    if (isLegacyName || company.name !== defaultCode2.name || aliasesChanged) {
+      migrated = true;
+      return {
+        ...company,
+        code: "2",
+        name: defaultCode2.name,
+        aliases: mergedAliases,
+      };
+    }
+
+    return company;
+  });
+
+  return { companies: nextCompanies, migrated };
+}
+
+export const OWN_COMPANY_RECIPIENT_WARNING =
+  "Pozor: v polju Naslovnik je vpisano lastno podjetje. Vpišite dejanskega dobavitelja ali pošiljatelja.";
+
+function normalizeCompanyComparisonText(input: string): string {
+  return input
+    .toUpperCase()
+    .replace(/[.,;:/\-_]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+/**
+ * Preveri, ali besedilo predstavlja ime ali vzdevek kateregakoli lastnega podjetja iz šifranta.
+ */
+export function isOwnCompanyName(
+  value: string | null | undefined,
+  companies: CompanyOption[] = DEFAULT_COMPANIES
+): boolean {
+  if (!value) return false;
+  const normalizedVal = normalizeCompanyComparisonText(value);
+  if (!normalizedVal) return false;
+
+  const pool = [...(companies.length > 0 ? companies : []), ...DEFAULT_COMPANIES];
+  for (const company of pool) {
+    for (const rawTerm of [company.name, ...(company.aliases ?? [])]) {
+      const normalizedTerm = normalizeCompanyComparisonText(rawTerm);
+      if (normalizedTerm.length < 4) continue;
+      if (
+        normalizedVal === normalizedTerm ||
+        normalizedVal.startsWith(`${normalizedTerm} `) ||
+        normalizedVal.endsWith(` ${normalizedTerm}`) ||
+        normalizedVal.includes(` ${normalizedTerm} `)
+      ) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+const SLOVENIAN_DATE_REGEX = /^(\d{2})\.(\d{2})\.(\d{4})$/;
+const ISO_DATE_REGEX = /^(\d{4})-(\d{2})-(\d{2})$/;
+
+export function parseSlovenianDateParts(
+  value: string
+): { day: number; month: number; year: number } | null {
+  const match = SLOVENIAN_DATE_REGEX.exec(value.trim());
+  if (!match) return null;
+  const day = Number(match[1]);
+  const month = Number(match[2]);
+  const year = Number(match[3]);
+  if (month < 1 || month > 12 || day < 1 || day > 31 || year < 1900 || year > 2100) {
+    return null;
+  }
+  const date = new Date(year, month - 1, day);
+  if (
+    date.getFullYear() !== year ||
+    date.getMonth() !== month - 1 ||
+    date.getDate() !== day
+  ) {
+    return null;
+  }
+  return { day, month, year };
+}
+
+/**
+ * Preveri, ali je datum v veljavnem slovenskem zapisu DD.MM.LLLL in predstavlja obstoječ koledarski dan.
+ */
+export function isValidSlovenianDate(value: string): boolean {
+  return parseSlovenianDateParts(value) !== null;
+}
+
+/**
+ * Iz datuma prejema (DD.MM.LLLL) izračuna ISO datum za Excel stolpec DATUM A. (LLLL-MM-DD).
+ */
+export function computeDatumA(datumPrejema: string): string {
+  const parts = parseSlovenianDateParts(datumPrejema);
+  if (!parts) return "";
+  const yyyy = String(parts.year);
+  const mm = String(parts.month).padStart(2, "0");
+  const dd = String(parts.day).padStart(2, "0");
+  return `${yyyy}-${mm}-${dd}`;
+}
+
+/**
+ * Pretvori slovenski datum DD.MM.LLLL v Date objekt v UTC (brez časovnega zamika za Excel).
+ */
+export function slovenianDateToUtcDate(datumPrejema: string): Date | null {
+  const parts = parseSlovenianDateParts(datumPrejema);
+  if (!parts) return null;
+  return new Date(Date.UTC(parts.year, parts.month - 1, parts.day));
+}
+
+/**
+ * Pretvori ISO datum LLLL-MM-DD v slovenski zapis DD.MM.LLLL.
+ */
+export function isoDateToSlovenianDate(isoDate: string): string {
+  const match = ISO_DATE_REGEX.exec(isoDate.trim());
+  if (!match) return "";
+  const candidate = `${match[3]!}.${match[2]!}.${match[1]!}`;
+  return isValidSlovenianDate(candidate) ? candidate : "";
+}
+
+/**
+ * Vrne današnji lokalni datum v ISO obliki LLLL-MM-DD.
+ */
+export function getTodayIsoDate(): string {
+  const now = new Date();
+  const yyyy = String(now.getFullYear());
+  const mm = String(now.getMonth() + 1).padStart(2, "0");
+  const dd = String(now.getDate()).padStart(2, "0");
+  return `${yyyy}-${mm}-${dd}`;
+}
+
+/**
+ * Iz datuma prejema (DD.MM.LLLL) samodejno izračuna mesec obračuna v obliki 1.MM.LLLL.
+ */
+export function computeMesecObracuna(datumPrejema: string): string {
+  const parts = parseSlovenianDateParts(datumPrejema);
+  if (!parts) return "";
+  const mm = String(parts.month).padStart(2, "0");
+  return `1.${mm}.${parts.year}`;
+}
+
+/**
+ * Sinhronizira vsa datumska polja iz datuma prejema (DD.MM.LLLL).
+ */
+export function deriveDateFields(datumPrejema: string): {
+  datumA: string;
+  datumPrejema: string;
+  mesecObracuna: string;
+} {
+  const trimmed = datumPrejema.trim();
+  return {
+    datumA: computeDatumA(trimmed),
+    datumPrejema: trimmed,
+    mesecObracuna: computeMesecObracuna(trimmed),
+  };
+}
+
+/**
+ * Vrne današnji datum v slovenski obliki DD.MM.LLLL.
+ */
+export function getTodaySlovenianDate(): string {
+  const now = new Date();
+  const dd = String(now.getDate()).padStart(2, "0");
+  const mm = String(now.getMonth() + 1).padStart(2, "0");
+  const yyyy = String(now.getFullYear());
+  return `${dd}.${mm}.${yyyy}`;
+}
+
+/**
+ * Oblikuje bruto znesek za ime datoteke z uporabo slovenske decimalne vejice brez nepotrebnih ničel.
+ * Primer: 793 -> "793", 14.5 -> "14,5", 14.55 -> "14,55", null -> "".
+ */
+export function formatAmountForFilename(bruto: number | null | undefined): string {
+  if (bruto === null || bruto === undefined || !Number.isFinite(bruto)) {
+    return "";
+  }
+  const rounded = Math.round(bruto * 100) / 100;
+  const formatted = rounded.toFixed(2).replace(/\.?0+$/, "");
+  return formatted.replace(".", ",");
+}
+
+/**
+ * Preveri matematično skladnost računa: neto + ddv == bruto (z toleranco 0.01 EUR za zaokroževanje).
+ */
+export function checkInvoiceMath(
+  neto: number | null | undefined,
+  ddv: number | null | undefined,
+  bruto: number | null | undefined
+): { valid: boolean; expectedBruto?: number; diff?: number } {
+  if (
+    neto === null ||
+    neto === undefined ||
+    ddv === null ||
+    ddv === undefined ||
+    bruto === null ||
+    bruto === undefined
+  ) {
+    return { valid: true };
+  }
+  if (!Number.isFinite(neto) || !Number.isFinite(ddv) || !Number.isFinite(bruto)) {
+    return { valid: true };
+  }
+  const expectedBruto = Math.round((neto + ddv) * 100) / 100;
+  const diff = Math.round((bruto - expectedBruto) * 100) / 100;
+  return {
+    valid: Math.abs(diff) <= 0.01,
+    expectedBruto,
+    diff,
+  };
+}
+
+/**
+ * Sanitizira posamezen segment imena datoteke:
+ * - nedovoljene znake (/ \ : * ? " < > |) zamenja z "-"
+ * - odstrani krmilne znake in prepreči ".." potovanja po mapah
+ * - združi zaporedne presledke in obreže robove
+ */
+export function sanitizeFilenameSegment(input: string): string {
+  return input
+    .replace(/[\x00-\x1F\x7F]/g, "")
+    .replace(/[\/\\:*?"<>|]/g, "-")
+    .replace(/\.{2,}/g, ".")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+export function isInvoiceType(vrsta: VrstaDokumenta): boolean {
+  return vrsta === "P_RAČUN" || vrsta === "I_RAČUN";
+}
+
+/**
+ * Skrajša opis storitve/zadeve na največ maxLength znakov (privzeto 65) v VELIKIH TISKANIH ČRKAH
+ * ter prepreči rezanje sredi besede, kadar je to mogoče.
+ */
+export function truncateServiceDescription(
+  input: string,
+  maxLength = 65
+): string {
+  const normalized = input.replace(/\s+/g, " ").trim().toUpperCase();
+  if (normalized.length <= maxLength) return normalized;
+  const sliced = normalized.slice(0, maxLength);
+  const lastSpace = sliced.lastIndexOf(" ");
+  if (lastSpace > Math.floor(maxLength * 0.5)) {
+    return sliced.slice(0, lastSpace).replace(/[,\s]+$/g, "").trim();
+  }
+  return sliced.replace(/[,\s]+$/g, "").trim();
+}
+
+export const DocumentMetadataSchema = z
+  .object({
+    id: z.coerce
+      .number({ invalid_type_error: "ID mora biti celo število." })
+      .int("ID mora biti celo število.")
+      .min(1, "ID mora biti pozitiven."),
+    datumA: z.string().trim().default(""),
+    datumPrejema: z
+      .string()
+      .trim()
+      .refine(isValidSlovenianDate, {
+        message: "Datum prejema mora biti v veljavni obliki DD.MM.LLLL.",
+      }),
+    mesecObracuna: z.string().trim(),
+    vrstaDokumenta: z.enum(VRSTE_DOKUMENTOV, {
+      errorMap: () => ({ message: "Izberite veljavno vrsto dokumenta." }),
+    }),
+    podjetje: z.string().trim().min(1, "Podjetje je obvezno.").max(120),
+    sifraPodjetja: z.string().trim().min(1, "Šifra podjetja je obvezna.").max(16),
+    stInterneFakture: z.string().trim().max(80).default(""),
+    stDobaviteljeveFakture: z.string().trim().max(80).default(""),
+    naslovnik: z
+      .string()
+      .trim()
+      .min(1, "Naslovnik / pošiljatelj je obvezen.")
+      .max(160)
+      .transform((v) => v.toUpperCase()),
+    vrstaStoritve: z
+      .string()
+      .trim()
+      .max(240)
+      .default("")
+      .transform((v) => v.toUpperCase()),
+    neto: z.number().finite().min(0, "Neto znesek ne more biti negativen.").nullable().default(null),
+    ddv: z.number().finite().min(0, "DDV ne more biti negativen.").nullable().default(null),
+    bruto: z.number().finite().min(0, "Bruto znesek ne more biti negativen.").nullable().default(null),
+    placano: z.enum(PLACANO_VALUES).default(""),
+    zalozenaSredstva: z.enum(ZALOZENA_VALUES).default(""),
+    fileExtension: z.string().trim().max(16).nullable().optional(),
+  })
+  .superRefine((doc, ctx) => {
+    if (!isInvoiceType(doc.vrstaDokumenta)) {
+      if (doc.vrstaStoritve.length === 0) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ["vrstaStoritve"],
+          message: "Vrsta storitve / zadeva je obvezna za POŠTA in DOPIS.",
+        });
+      }
+      if (doc.stInterneFakture.length > 0) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ["stInterneFakture"],
+          message: "Dokumenti vrste POŠTA ali DOPIS ne smejo imeti številke interne fakture.",
+        });
+      }
+      if (doc.stDobaviteljeveFakture.length > 0) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ["stDobaviteljeveFakture"],
+          message: "Dokumenti vrste POŠTA ali DOPIS ne smejo imeti številke dobaviteljeve fakture.",
+        });
+      }
+    }
+  })
+  .transform((doc) => {
+    if (
+      doc.vrstaDokumenta === "P_RAČUN" &&
+      doc.stInterneFakture.length === 0 &&
+      doc.stDobaviteljeveFakture.length > 0
+    ) {
+      return {
+        ...doc,
+        stInterneFakture: doc.stDobaviteljeveFakture,
+      };
+    }
+    return doc;
+  });
+
+export type DocumentMetadata = z.infer<typeof DocumentMetadataSchema>;
+
+export const FILENAME_CASE_STYLES = ["as_is", "upper", "lower"] as const;
+export type FilenameCaseStyle = (typeof FILENAME_CASE_STYLES)[number];
+
+export type FilenameRuleMode = "default" | "custom";
+
+export interface FilenameRuleConfig {
+  mode: FilenameRuleMode;
+  prompt: string;
+  template: string;
+  caseStyle: FilenameCaseStyle;
+  aiInstruction: string;
+  summary: string;
+}
+
+export const FilenameRuleConfigSchema = z.object({
+  mode: z.enum(["default", "custom"]).default("default"),
+  prompt: z.string().max(600).default(""),
+  template: z.string().trim().max(240).default(""),
+  caseStyle: z.enum(FILENAME_CASE_STYLES).default("as_is"),
+  aiInstruction: z.string().trim().max(500).default(""),
+  summary: z.string().trim().max(300).default(""),
+});
+
+export const DEFAULT_FILENAME_RULE: FilenameRuleConfig = {
+  mode: "default",
+  prompt: "",
+  template: "",
+  caseStyle: "as_is",
+  aiInstruction: "",
+  summary: "",
+};
+
+export interface FilenameTemplateTokenInfo {
+  token: string;
+  label: string;
+  example: string;
+}
+
+export const FILENAME_TEMPLATE_TOKENS: readonly FilenameTemplateTokenInfo[] = [
+  { token: "{ID}", label: "Zaporedni ID", example: "70001" },
+  { token: "{VRSTA_DOK}", label: "Vrsta dokumenta", example: "P_RAČUN" },
+  { token: "{ST_FAKTURE}", label: "Št. fakture", example: "412-3" },
+  { token: "{ST_INTERNE}", label: "Št. interne fakture", example: "IR-2026-089" },
+  { token: "{ST_DOBAVITELJA}", label: "Št. dobaviteljeve fakture", example: "412-3" },
+  { token: "{NASLOVNIK}", label: "Naslovnik / pošiljatelj", example: "GEO-MERITVE D.O.O." },
+  { token: "{OPIS}", label: "Vrsta storitve / opis", example: "GEODETSKI NAČRT" },
+  { token: "{ZNESEK}", label: "Bruto znesek", example: "793" },
+  { token: "{ZNESEK_EUR}", label: "Bruto znesek + EUR", example: "793 EUR" },
+  { token: "{NETO}", label: "Neto znesek", example: "650" },
+  { token: "{DDV}", label: "Znesek DDV", example: "143" },
+  { token: "{PODJETJE}", label: "Podjetje", example: "INPRO GROUP D.O.O." },
+  { token: "{SIFRA}", label: "Šifra podjetja", example: "2" },
+  { token: "{DATUM}", label: "Datum prejema", example: "12.11.2026" },
+  { token: "{DATUM_A}", label: "Datum (ISO)", example: "2026-11-12" },
+  { token: "{MESEC}", label: "Mesec obračuna", example: "1.11.2026" },
+  { token: "{PLACANO}", label: "Plačano", example: "plačano" },
+  { token: "{ZALOZENA}", label: "Založena sredstva", example: "založena sredstva" },
+] as const;
+
+export interface FilenameRenderOptions {
+  customTemplate?: string | null;
+  caseStyle?: FilenameCaseStyle;
+}
+
+export function getActiveFilenameOptions(
+  rule?: FilenameRuleConfig | null
+): FilenameRenderOptions | undefined {
+  if (!rule || rule.mode !== "custom") return undefined;
+  const trimmed = rule.template.trim();
+  if (!trimmed) return undefined;
+  return {
+    customTemplate: trimmed,
+    caseStyle: rule.caseStyle,
+  };
+}
+
+function normalizeOutputExtension(ext?: string | null): string {
+  if (!ext) return ".pdf";
+  const trimmed = ext.trim().toLowerCase();
+  if (!trimmed) return ".pdf";
+  const withDot = trimmed.startsWith(".") ? trimmed : `.${trimmed}`;
+  return /^\.[a-z0-9]{1,12}$/.test(withDot) ? withDot : ".pdf";
+}
+
+/**
+ * Deterministično sestavi ime datoteke po strogem pravilu podjetja INPRO GROUP
+ * ali po izbirni predlogi po meri, kadar je ta aktivna:
+ * {ID}_{VRSTA_DOK}_{ST_FAKTURE}_{NASLOVNIK}_{VRSTA_STORITVE}_{ZNESEK} EUR_{PODJETJE}_prejeto dne {DATUM}.pdf
+ */
+export function generateDocumentFilename(
+  doc: {
+    id: number;
+    vrstaDokumenta: VrstaDokumenta;
+    stInterneFakture?: string;
+    stDobaviteljeveFakture?: string;
+    naslovnik: string;
+    vrstaStoritve: string;
+    bruto?: number | null;
+    neto?: number | null;
+    ddv?: number | null;
+    podjetje: string;
+    sifraPodjetja?: string;
+    datumPrejema: string;
+    datumA?: string;
+    mesecObracuna?: string;
+    placano?: string;
+    zalozenaSredstva?: string;
+    fileExtension?: string | null;
+  },
+  options?: FilenameRenderOptions
+): string {
+  const outputExt = normalizeOutputExtension(doc.fileExtension);
+  const idPart = sanitizeFilenameSegment(String(doc.id || ""));
+  const vrstaPart = sanitizeFilenameSegment(doc.vrstaDokumenta);
+
+  let rawInvoiceNumber = "";
+  if (doc.vrstaDokumenta === "I_RAČUN") {
+    rawInvoiceNumber =
+      doc.stInterneFakture?.trim() || doc.stDobaviteljeveFakture?.trim() || "";
+  } else if (doc.vrstaDokumenta === "P_RAČUN") {
+    rawInvoiceNumber =
+      doc.stDobaviteljeveFakture?.trim() || doc.stInterneFakture?.trim() || "";
+  }
+  const invoicePart = sanitizeFilenameSegment(rawInvoiceNumber);
+
+  const naslovnikPart = sanitizeFilenameSegment((doc.naslovnik || "").toUpperCase());
+  const storitevPart = sanitizeFilenameSegment((doc.vrstaStoritve || "").toUpperCase());
+
+  const amountPart = formatAmountForFilename(doc.bruto);
+  const amountWithCurrency = `${amountPart} EUR`;
+
+  const podjetjePart = sanitizeFilenameSegment(doc.podjetje || "");
+  const datumPart = sanitizeFilenameSegment(doc.datumPrejema || "");
+
+  const customTemplate = options?.customTemplate?.trim();
+  if (!customTemplate) {
+    const baseName = `${idPart}_${vrstaPart}_${invoicePart}_${naslovnikPart}_${storitevPart}_${amountWithCurrency}_${podjetjePart}_prejeto dne ${datumPart}`;
+    return `${baseName}${outputExt}`;
+  }
+
+  const templateWithoutExt = customTemplate.replace(/\.pdf$/i, "");
+  const netoPart = formatAmountForFilename(doc.neto);
+  const ddvPart = formatAmountForFilename(doc.ddv);
+  const datumAPart = sanitizeFilenameSegment(
+    doc.datumA?.trim() || computeDatumA(doc.datumPrejema || "")
+  );
+  const mesecPart = sanitizeFilenameSegment(
+    doc.mesecObracuna?.trim() || computeMesecObracuna(doc.datumPrejema || "")
+  );
+  const sifraPart = sanitizeFilenameSegment(doc.sifraPodjetja || "");
+  const stInternePart = sanitizeFilenameSegment(doc.stInterneFakture || "");
+  const stDobaviteljaPart = sanitizeFilenameSegment(
+    doc.stDobaviteljeveFakture || ""
+  );
+  const placanoPart = sanitizeFilenameSegment(doc.placano || "");
+  const zalozenaPart = sanitizeFilenameSegment(doc.zalozenaSredstva || "");
+  const znesekEurPart = amountPart ? `${amountPart} EUR` : "";
+
+  const tokenMap: Record<string, string> = {
+    ID: idPart,
+    VRSTA_DOK: vrstaPart,
+    ST_FAKTURE: invoicePart,
+    ST_INTERNE: stInternePart,
+    ST_DOBAVITELJA: stDobaviteljaPart,
+    NASLOVNIK: naslovnikPart,
+    OPIS: storitevPart,
+    VRSTA_STORITVE: storitevPart,
+    STORITEV: storitevPart,
+    ZADEVA: storitevPart,
+    ZNESEK: amountPart,
+    BRUTO: amountPart,
+    ZNESEK_EUR: znesekEurPart,
+    NETO: netoPart,
+    DDV: ddvPart,
+    PODJETJE: podjetjePart,
+    SIFRA: sifraPart,
+    SIFRA_PODJETJA: sifraPart,
+    DATUM: datumPart,
+    DATUM_PREJEMA: datumPart,
+    DATUM_A: datumAPart,
+    DATUM_ISO: datumAPart,
+    MESEC: mesecPart,
+    MESEC_OBRACUNA: mesecPart,
+    PLACANO: placanoPart,
+    ZALOZENA: zalozenaPart,
+  };
+
+  const rendered = templateWithoutExt.replace(
+    /\{([A-Za-z0-9_ČŠŽčšž]+)\}/g,
+    (fullMatch, rawKey: string) => {
+      const normalizedKey = rawKey
+        .toUpperCase()
+        .replace(/Č/g, "C")
+        .replace(/Š/g, "S")
+        .replace(/Ž/g, "Z");
+      if (rawKey.toUpperCase() in tokenMap) {
+        return tokenMap[rawKey.toUpperCase()] ?? "";
+      }
+      if (normalizedKey in tokenMap) {
+        return tokenMap[normalizedKey] ?? "";
+      }
+      return fullMatch;
+    }
+  );
+
+  let stem = sanitizeFilenameSegment(rendered).replace(/^[.\-\s]+|[.\s]+$/g, "");
+  if (options?.caseStyle === "lower") {
+    stem = stem.toLowerCase();
+  } else if (options?.caseStyle === "upper") {
+    stem = stem.toUpperCase();
+  }
+
+  if (!stem) {
+    stem = `dokument_${idPart || "neimenovan"}`;
+  }
+
+  return `${stem}${outputExt}`;
+}
+
+export const UNCERTAIN_FIELD_NAMES = [
+  "datumPrejema",
+  "vrstaDokumenta",
+  "podjetje",
+  "sifraPodjetja",
+  "stInterneFakture",
+  "stDobaviteljeveFakture",
+  "naslovnik",
+  "vrstaStoritve",
+  "neto",
+  "ddv",
+  "bruto",
+  "placano",
+  "zalozenaSredstva",
+] as const;
+
+export type UncertainFieldName = (typeof UNCERTAIN_FIELD_NAMES)[number];
+
+/**
+ * Tolerantna Zod shema za validacijo surovega AI odgovora pred pretvorbo v obrazec.
+ */
+export const AiRawExtractionSchema = z.object({
+  datumPrejema: z.string().nullable().optional(),
+  vrstaDokumenta: z.enum(VRSTE_DOKUMENTOV).nullable().optional(),
+  podjetje: z.string().nullable().optional(),
+  stInterneFakture: z.string().nullable().optional(),
+  stDobaviteljeveFakture: z.string().nullable().optional(),
+  naslovnik: z.string().nullable().optional(),
+  vrstaStoritve: z.string().nullable().optional(),
+  neto: z.number().finite().nullable().optional(),
+  ddv: z.number().finite().nullable().optional(),
+  bruto: z.number().finite().nullable().optional(),
+  placano: z.enum(PLACANO_VALUES).nullable().optional(),
+  zalozenaSredstva: z.enum(ZALOZENA_VALUES).nullable().optional(),
+  hasHandwriting: z.boolean().nullable().optional(),
+  handwritingNote: z.string().trim().max(400).nullable().optional(),
+  uncertainFields: z.array(z.string()).nullable().optional(),
+});
+
+export type AiRawExtraction = z.infer<typeof AiRawExtractionSchema>;
+
+export const ExportExcelRequestSchema = z.object({
+  documents: z
+    .array(DocumentMetadataSchema)
+    .min(1, "Za izvoz v Excel izberite vsaj en potrjen dokument."),
+  filenameTemplate: z.string().trim().max(240).optional(),
+  filenameCaseStyle: z.enum(FILENAME_CASE_STYLES).optional(),
+});
+
+export const ExportZipManifestItemSchema = z.object({
+  fileKey: z.string().min(1),
+  document: DocumentMetadataSchema,
+});
+
+export const ExportZipManifestSchema = z
+  .array(ExportZipManifestItemSchema)
+  .min(1, "Za izvoz v ZIP arhiv izberite vsaj en dokument.");
+
+/**
+ * Tolerantnejša shema za prenos vseh pregledanih datotek z Delovne mize v ZIP arhivu
+ * (omogoča prenos tudi dokumentov, ki še nimajo izpolnjenih vseh obveznih polj).
+ */
+export const ExportZipDraftDocumentSchema = z.object({
+  id: z.coerce
+    .number({ invalid_type_error: "ID mora biti celo število." })
+    .int("ID mora biti celo število.")
+    .min(1, "ID mora biti pozitiven."),
+  datumA: z.string().trim().default(""),
+  datumPrejema: z.string().trim().default(""),
+  mesecObracuna: z.string().trim().default(""),
+  vrstaDokumenta: z.enum(VRSTE_DOKUMENTOV).default("POŠTA"),
+  podjetje: z.string().trim().max(120).default("INPRO GROUP D.O.O."),
+  sifraPodjetja: z.string().trim().max(16).default("2"),
+  stInterneFakture: z.string().trim().max(80).default(""),
+  stDobaviteljeveFakture: z.string().trim().max(80).default(""),
+  naslovnik: z
+    .string()
+    .trim()
+    .max(160)
+    .default("")
+    .transform((v) => v.toUpperCase()),
+  vrstaStoritve: z
+    .string()
+    .trim()
+    .max(240)
+    .default("")
+    .transform((v) => v.toUpperCase()),
+  neto: z.number().finite().min(0).nullable().default(null),
+  ddv: z.number().finite().min(0).nullable().default(null),
+  bruto: z.number().finite().min(0).nullable().default(null),
+  placano: z.enum(PLACANO_VALUES).default(""),
+  zalozenaSredstva: z.enum(ZALOZENA_VALUES).default(""),
+  fileExtension: z.string().trim().max(16).nullable().optional(),
+});
+
+export const ExportZipDraftManifestItemSchema = z.object({
+  fileKey: z.string().min(1),
+  document: ExportZipDraftDocumentSchema,
+});
+
+export const ExportZipDraftManifestSchema = z
+  .array(ExportZipDraftManifestItemSchema)
+  .min(1, "Za izvoz v ZIP arhiv izberite vsaj en dokument.");
+
+export const ExportZipJsonRequestSchema = z.object({
+  documentIds: z
+    .array(z.string().trim().min(1))
+    .min(1, "Za izvoz v ZIP arhiv izberite vsaj en dokument.")
+    .optional(),
+  batchDate: z.string().trim().optional(),
+  filenameTemplate: z.string().trim().max(240).optional(),
+  filenameCaseStyle: z.enum(FILENAME_CASE_STYLES).optional(),
+});
