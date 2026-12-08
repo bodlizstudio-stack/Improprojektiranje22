@@ -58,16 +58,22 @@ export const TEXT_EXTRACTABLE_EXTENSIONS = [
 
 export const CAD_EXTENSIONS = [".dxf", ".dwg"] as const;
 
+const BINARY_DXF_PREFIX = "AutoCAD Binary DXF";
+
 /**
  * Preveri, ali je .dxf datoteka binarna (AutoCAD Binary DXF ali vsebuje NUL bajte).
  */
-export function isBinaryDxfBuffer(buffer: Buffer): boolean {
+export function isBinaryDxfBuffer(buffer: Uint8Array): boolean {
   if (!buffer || buffer.byteLength === 0) return false;
-  const asciiPrefix = buffer
-    .subarray(0, Math.min(buffer.byteLength, 22))
-    .toString("ascii");
-  if (asciiPrefix.startsWith("AutoCAD Binary DXF")) {
-    return true;
+  if (buffer.byteLength >= BINARY_DXF_PREFIX.length) {
+    let matchesPrefix = true;
+    for (let i = 0; i < BINARY_DXF_PREFIX.length; i++) {
+      if (buffer[i] !== BINARY_DXF_PREFIX.charCodeAt(i)) {
+        matchesPrefix = false;
+        break;
+      }
+    }
+    if (matchesPrefix) return true;
   }
   const scanLimit = Math.min(buffer.byteLength, 4096);
   for (let i = 0; i < scanLimit; i++) {
@@ -78,15 +84,24 @@ export function isBinaryDxfBuffer(buffer: Buffer): boolean {
   return false;
 }
 
-function hasPdfMagicHeader(buffer: Buffer): boolean {
+function hasPdfMagicHeader(buffer: Uint8Array): boolean {
   if (!buffer || buffer.byteLength < PDF_MAGIC_BYTES.length) return false;
   const scanLimit = Math.min(buffer.byteLength, 1024);
-  return (
-    buffer.subarray(0, scanLimit).indexOf(Buffer.from(PDF_MAGIC_BYTES)) !== -1
-  );
+  const maxStart = scanLimit - PDF_MAGIC_BYTES.length;
+  for (let i = 0; i <= maxStart; i++) {
+    let matched = true;
+    for (let j = 0; j < PDF_MAGIC_BYTES.length; j++) {
+      if (buffer[i + j] !== PDF_MAGIC_BYTES[j]) {
+        matched = false;
+        break;
+      }
+    }
+    if (matched) return true;
+  }
+  return false;
 }
 
-function hasJpegMagicHeader(buffer: Buffer): boolean {
+function hasJpegMagicHeader(buffer: Uint8Array): boolean {
   return (
     buffer.byteLength >= 3 &&
     buffer[0] === 0xff &&
@@ -95,7 +110,7 @@ function hasJpegMagicHeader(buffer: Buffer): boolean {
   );
 }
 
-function hasPngMagicHeader(buffer: Buffer): boolean {
+function hasPngMagicHeader(buffer: Uint8Array): boolean {
   return (
     buffer.byteLength >= 4 &&
     buffer[0] === 0x89 &&
@@ -105,7 +120,7 @@ function hasPngMagicHeader(buffer: Buffer): boolean {
   );
 }
 
-function hasWebpMagicHeader(buffer: Buffer): boolean {
+function hasWebpMagicHeader(buffer: Uint8Array): boolean {
   return (
     buffer.byteLength >= 12 &&
     buffer[0] === 0x52 &&
@@ -119,7 +134,7 @@ function hasWebpMagicHeader(buffer: Buffer): boolean {
   );
 }
 
-function hasZipMagicHeader(buffer: Buffer): boolean {
+function hasZipMagicHeader(buffer: Uint8Array): boolean {
   return (
     buffer.byteLength >= 4 &&
     buffer[0] === 0x50 &&
@@ -219,7 +234,7 @@ export function getMimeTypeForFileName(fileName: string | null | undefined): str
  * Zavrne le nevarne izvršljive datoteke in datoteke nad 50 MB.
  */
 export function validateUploadedDocumentBuffer(
-  buffer: Buffer,
+  buffer: Uint8Array,
   fileName: string
 ): UploadedDocumentValidationResult {
   const extension = extractSafeFileExtension(fileName);
@@ -281,7 +296,7 @@ export function validateUploadedDocumentBuffer(
     let magicError: string | null = null;
     if (isPdf && !hasValidPdfHeader) {
       magicError =
-        "Varnostna zavrnitev: vsebina PDF datoteke ne ustreza veljavni PDF glavi (%PDF-).";
+        "Datoteka ni veljaven PDF (manjka veljavna PDF glava %PDF-).";
     } else if ((extension === ".jpg" || extension === ".jpeg") && !hasJpegMagicHeader(buffer)) {
       magicError =
         "Varnostna zavrnitev: vsebina datoteke ne ustreza veljavnemu JPEG podpisu.";
@@ -340,7 +355,7 @@ export function validateUploadedDocumentBuffer(
  * Preveri velikost datoteke, končnico .pdf ter podpis Magic Bytes (%PDF-) neposredno v pomnilniku.
  */
 export function validatePdfBuffer(
-  buffer: Buffer,
+  buffer: Uint8Array,
   fileName: string
 ): PdfValidationResult {
   if (!fileName || !fileName.toLowerCase().endsWith(".pdf")) {

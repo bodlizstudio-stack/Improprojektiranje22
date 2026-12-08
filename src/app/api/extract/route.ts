@@ -305,7 +305,11 @@ export async function POST(request: NextRequest) {
     );
 
     const warnings = [...extraction.warnings];
-    if (textExtractionWarning && !warnings.includes(textExtractionWarning)) {
+    if (
+      textExtractionWarning &&
+      extractedText.trim().length < 10 &&
+      !warnings.includes(textExtractionWarning)
+    ) {
       warnings.unshift(textExtractionWarning);
     }
 

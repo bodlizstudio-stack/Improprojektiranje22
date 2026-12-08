@@ -730,6 +730,7 @@ async function run() {
   assert.equal(validateUploadedDocumentBuffer(txtBuf, "opomba.txt").canRunAi, true);
   const txtOut = await extractTextFromOfficeOrTextBuffer(txtBuf, "opomba.txt");
   assert.ok(txtOut.text.includes("Predračun za geodetski posnetek"));
+  assert.equal(txtOut.warning, undefined);
 
   const encodedSubject = Buffer.from("Račun za projekt", "utf8").toString("base64");
   const emlRaw = [
@@ -754,6 +755,7 @@ async function run() {
   assert.ok(emlOut.text.includes("Subject: Račun za projekt"));
   assert.ok(emlOut.text.includes("posiljamo racun za PZI"));
   assert.ok(!emlOut.text.includes("AAAAAAAAAAAA"), "Base64 priponka mora biti izpuščena");
+  assert.equal(emlOut.warning, undefined);
 
   for (const ext of [".docx", ".xlsx", ".eml", ".dwg", ".jpg"]) {
     const renamed = generateDocumentFilename({
@@ -2533,6 +2535,22 @@ async function run() {
     queueSpeed: "fast",
     migrated: true,
   });
+
+  // 29.g Brskalniški Uint8Array in prazno .eml opozorilo
+  const browserFakePdf = new Uint8Array([0x4e, 0x4f, 0x54, 0x5f, 0x50, 0x44, 0x46]);
+  const browserFakePdfRes = validateUploadedDocumentBuffer(browserFakePdf, "ponaredek.pdf");
+  assert.equal(browserFakePdfRes.valid, false);
+  assert.ok((browserFakePdfRes.error ?? "").includes("Datoteka ni veljaven PDF"));
+
+  const emptyEmlOut = await extractTextFromOfficeOrTextBuffer(
+    Buffer.from("Hi!", "utf8"),
+    "prazno.eml"
+  );
+  assert.equal(emptyEmlOut.text, "");
+  assert.equal(
+    emptyEmlOut.warning,
+    "E-poštno sporočilo (.eml) ne vsebuje berljivega besedila."
+  );
 
   console.log("VSI TESTI OSNOVNE LOGIKE SO USPEŠNO OPRAVLJENI!");
 }

@@ -66,6 +66,7 @@ export function Dropzone() {
           ref={inputRef}
           type="file"
           multiple
+          accept=".pdf,.jpg,.jpeg,.png,.webp,.docx,.xlsx,.txt,.csv,.eml,.dxf,.dwg,.zip"
           className="hidden"
           onChange={async (e) => {
             const picked = e.target.files ? Array.from(e.target.files) : [];

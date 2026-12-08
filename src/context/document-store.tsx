@@ -59,6 +59,7 @@ import {
   isTextExtractableFileName,
   MAX_PDF_SIZE_BYTES,
   MAX_PDF_SIZE_MB,
+  validateUploadedDocumentBuffer,
 } from "@/lib/security/pdf-validator";
 import { ZipLimitError } from "@/lib/security/zip-guard";
 import { MAX_XLSX_SIZE_BYTES } from "@/lib/security/xlsx-validator";
@@ -1685,6 +1686,18 @@ export function DocumentStoreProvider({
                 errors.push(formatSizeError(entry.name, entry.bytes.byteLength));
                 continue;
               }
+              const entryCheck = validateUploadedDocumentBuffer(
+                entry.bytes,
+                entry.name
+              );
+              if (!entryCheck.valid) {
+                errors.push(
+                  `"${entry.name}" v "${file.name}": ${
+                    entryCheck.error || "Datoteka ni dovoljena."
+                  }`
+                );
+                continue;
+              }
               const extractedFile = new File([entry.bytes.slice()], entry.name, {
                 type: getMimeTypeForFileName(entry.name),
               });
@@ -1707,6 +1720,14 @@ export function DocumentStoreProvider({
 
         if (bytes.byteLength > maxUploadBytes) {
           errors.push(formatSizeError(file.name, bytes.byteLength));
+          continue;
+        }
+
+        const contentCheck = validateUploadedDocumentBuffer(bytes, file.name);
+        if (!contentCheck.valid) {
+          errors.push(
+            `"${file.name}": ${contentCheck.error || "Datoteka ni dovoljena."}`
+          );
           continue;
         }
 

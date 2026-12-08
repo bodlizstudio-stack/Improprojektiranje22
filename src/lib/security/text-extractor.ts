@@ -26,13 +26,18 @@ function normalizeTextWhitespace(raw: string): string {
     .trim();
 }
 
-function finalizeOutput(rawText: string, warning?: string): TextExtractionOutput {
+function finalizeOutput(
+  rawText: string,
+  emptyWarning?: string,
+  minMeaningfulChars = 1
+): TextExtractionOutput {
   const normalized = normalizeTextWhitespace(rawText);
-  if (!normalized) {
+  if (!normalized || normalized.length < minMeaningfulChars) {
     return {
       text: "",
       preview: "",
-      warning: warning ?? "Iz datoteke ni bilo mogoče izvleči berljivega besedila.",
+      warning:
+        emptyWarning ?? "Iz datoteke ni bilo mogoče izvleči berljivega besedila.",
     };
   }
 
@@ -46,7 +51,7 @@ function finalizeOutput(rawText: string, warning?: string): TextExtractionOutput
       ? `${normalized.slice(0, MAX_PREVIEW_CHARS).trimEnd()}…`
       : normalized;
 
-  return warning ? { text, preview, warning } : { text, preview };
+  return { text, preview };
 }
 
 function decodeXmlEntities(input: string): string {
@@ -318,7 +323,8 @@ function extractEmlText(buffer: Buffer): TextExtractionOutput {
   const combined = [...interestingHeaders, "", cleanedBody].join("\n");
   return finalizeOutput(
     combined,
-    "E-poštno sporočilo (.eml) ne vsebuje berljivega besedila."
+    "E-poštno sporočilo (.eml) ne vsebuje berljivega besedila.",
+    10
   );
 }
 
@@ -617,6 +623,7 @@ export async function extractTextFromOfficeOrTextBuffer(
     case ".dxf":
       return extractDxfText(buffer);
     case ".txt":
+    case ".csv":
       return finalizeOutput(
         buffer.toString("utf8"),
         "Besedilna datoteka (.txt) je prazna."
