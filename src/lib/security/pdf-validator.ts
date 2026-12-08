@@ -295,8 +295,7 @@ export function validateUploadedDocumentBuffer(
   if (!isEmpty) {
     let magicError: string | null = null;
     if (isPdf && !hasValidPdfHeader) {
-      magicError =
-        "Datoteka ni veljaven PDF (manjka veljavna PDF glava %PDF-).";
+      magicError = "Datoteka ni veljaven PDF (manjka %PDF- glava).";
     } else if ((extension === ".jpg" || extension === ".jpeg") && !hasJpegMagicHeader(buffer)) {
       magicError =
         "Varnostna zavrnitev: vsebina datoteke ne ustreza veljavnemu JPEG podpisu.";

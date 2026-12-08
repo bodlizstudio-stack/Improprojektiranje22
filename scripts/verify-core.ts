@@ -2536,11 +2536,32 @@ async function run() {
     migrated: true,
   });
 
-  // 29.g Brskalniški Uint8Array in prazno .eml opozorilo
+  // 29.g Brskalniški Uint8Array, mešani ZIP arhiv in prazno .eml opozorilo
   const browserFakePdf = new Uint8Array([0x4e, 0x4f, 0x54, 0x5f, 0x50, 0x44, 0x46]);
   const browserFakePdfRes = validateUploadedDocumentBuffer(browserFakePdf, "ponaredek.pdf");
   assert.equal(browserFakePdfRes.valid, false);
-  assert.ok((browserFakePdfRes.error ?? "").includes("Datoteka ni veljaven PDF"));
+  assert.equal(
+    browserFakePdfRes.error,
+    "Datoteka ni veljaven PDF (manjka %PDF- glava)."
+  );
+
+  const mixedZip = new JSZip();
+  mixedZip.file("napad.html", "<html><script>alert(1)</script></html>");
+  mixedZip.file("ikona.svg", "<svg></svg>");
+  mixedZip.file("makro.xlsm", Buffer.from([0x50, 0x4b, 0x03, 0x04, 0x14, 0x00]));
+  mixedZip.file("ponaredek.pdf", "NOT_A_PDF_CONTENT");
+  mixedZip.file("veljaven.pdf", "%PDF-1.4\n1 0 obj\n<<>>\nendobj\n%%EOF");
+  const mixedZipBuf = new Uint8Array(
+    await mixedZip.generateAsync({ type: "nodebuffer" })
+  );
+  const unpackedMixed = await expandZipArchiveBytes(mixedZipBuf);
+  const acceptedFromMixed = unpackedMixed.filter(
+    (entry) => validateUploadedDocumentBuffer(entry.bytes, entry.name).valid
+  );
+  assert.deepEqual(
+    acceptedFromMixed.map((entry) => entry.name),
+    ["veljaven.pdf"]
+  );
 
   const emptyEmlOut = await extractTextFromOfficeOrTextBuffer(
     Buffer.from("Hi!", "utf8"),

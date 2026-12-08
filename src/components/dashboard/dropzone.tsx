@@ -118,11 +118,11 @@ export function Dropzone() {
       {uploadError && (
         <div
           role="alert"
-          className="flex items-center justify-between gap-3 rounded-lg border border-red-200/80 bg-red-50 px-3 py-1.5 text-xs font-medium text-red-700 dark:border-red-900/60 dark:bg-red-950/40 dark:text-red-300"
+          className="flex items-start justify-between gap-3 rounded-lg border border-red-200/80 bg-red-50 px-3 py-2 text-xs font-medium text-red-700 dark:border-red-900/60 dark:bg-red-950/40 dark:text-red-300"
         >
-          <div className="flex items-center gap-2">
-            <AlertCircle className="h-3.5 w-3.5 shrink-0" />
-            <span>{uploadError}</span>
+          <div className="flex items-start gap-2">
+            <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+            <span className="whitespace-pre-line">{uploadError}</span>
           </div>
           <button
             type="button"

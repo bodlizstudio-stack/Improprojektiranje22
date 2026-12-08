@@ -1753,8 +1753,14 @@ export function DocumentStoreProvider({
         );
       }
 
-      if (errors.length > 0) {
-        setUploadError(errors.join(" "));
+      if (errors.length === 1) {
+        setUploadError(errors[0]!);
+      } else if (errors.length > 1) {
+        setUploadError(
+          `Zavrnjene datoteke (${errors.length}):\n${errors
+            .map((e) => `• ${e}`)
+            .join("\n")}`
+        );
       }
       if (bufferedFiles.length === 0) return;
 
