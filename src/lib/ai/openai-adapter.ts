@@ -61,7 +61,8 @@ export async function extractWithOpenAiAdapter({
       companies,
       "openai",
       `Oblačni API (OpenAI)`,
-      text.trim().length >= 15
+      text.trim().length >= 15,
+      { fileName, sourceText: text }
     );
   } finally {
     clearTimeout(timer);

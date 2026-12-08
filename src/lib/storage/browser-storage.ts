@@ -110,6 +110,15 @@ export function writeBrowserLedger(
   return normalized;
 }
 
+export function clearBrowserLedger(): void {
+  if (typeof window === "undefined") return;
+  try {
+    window.localStorage.removeItem(BROWSER_LEDGER_STORAGE_KEY);
+  } catch {
+    // Prezri napako brisanja lokalne shrambe
+  }
+}
+
 function openBrowserFilesDb(): Promise<IDBDatabase | null> {
   if (typeof window === "undefined" || !("indexedDB" in window)) {
     return Promise.resolve(null);

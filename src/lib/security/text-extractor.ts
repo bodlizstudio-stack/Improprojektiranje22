@@ -1,6 +1,10 @@
 import ExcelJS from "exceljs";
-import JSZip from "jszip";
 import { extractSafeFileExtension, isBinaryDxfBuffer } from "./pdf-validator";
+import {
+  inspectZipArchiveLimits,
+  readZipEntryBytesSafe,
+  ZipLimitError,
+} from "./zip-guard";
 
 export const MAX_EXTRACTED_TEXT_CHARS = 16_000;
 export const MAX_DXF_EXTRACTED_CHARS = 6_000;
@@ -75,7 +79,7 @@ function stripWordXmlToText(xml: string): string {
 
 async function extractDocxText(buffer: Buffer): Promise<TextExtractionOutput> {
   try {
-    const zip = await JSZip.loadAsync(buffer);
+    const zip = await inspectZipArchiveLimits(buffer);
     const candidateParts = [
       "word/header1.xml",
       "word/document.xml",
@@ -86,7 +90,8 @@ async function extractDocxText(buffer: Buffer): Promise<TextExtractionOutput> {
     for (const partName of candidateParts) {
       const entry = zip.file(partName);
       if (!entry) continue;
-      const xml = await entry.async("string");
+      const bytes = await readZipEntryBytesSafe(entry);
+      const xml = Buffer.from(bytes).toString("utf8");
       const text = stripWordXmlToText(xml).trim();
       if (text) {
         sections.push(text);
@@ -101,11 +106,14 @@ async function extractDocxText(buffer: Buffer): Promise<TextExtractionOutput> {
     }
 
     return finalizeOutput(sections.join("\n\n"));
-  } catch {
+  } catch (err) {
     return {
       text: "",
       preview: "",
-      warning: "Branje Word dokumenta (.docx) ni uspelo.",
+      warning:
+        err instanceof ZipLimitError
+          ? err.message
+          : "Branje Word dokumenta (.docx) ni uspelo.",
     };
   }
 }
@@ -141,6 +149,17 @@ function extractExcelCellText(value: ExcelJS.CellValue): string {
 
 async function extractXlsxText(buffer: Buffer): Promise<TextExtractionOutput> {
   try {
+    const zip = await inspectZipArchiveLimits(buffer);
+    for (const entry of Object.values(zip.files)) {
+      if (entry.dir) continue;
+      if (
+        entry.name.startsWith("xl/worksheets/") ||
+        entry.name === "xl/sharedStrings.xml"
+      ) {
+        await readZipEntryBytesSafe(entry);
+      }
+    }
+
     const wb = new ExcelJS.Workbook();
     const arrayBuffer = new Uint8Array(buffer).slice().buffer;
     await wb.xlsx.load(arrayBuffer);
@@ -182,11 +201,14 @@ async function extractXlsxText(buffer: Buffer): Promise<TextExtractionOutput> {
     }
 
     return finalizeOutput(sheetBlocks.join("\n\n"));
-  } catch {
+  } catch (err) {
     return {
       text: "",
       preview: "",
-      warning: "Branje Excel datoteke (.xlsx) ni uspelo.",
+      warning:
+        err instanceof ZipLimitError
+          ? err.message
+          : "Branje Excel datoteke (.xlsx) ni uspelo.",
     };
   }
 }

@@ -37,12 +37,10 @@ export async function POST(request: NextRequest) {
       backupFileName: result.backupFileName,
       backupRelPath: result.backupRelPath,
     });
-  } catch (err) {
-    const reason =
-      err instanceof Error && err.message ? err.message : "neznana napaka";
+  } catch {
     return NextResponse.json(
       {
-        error: `Arhiviranje varnostne kopije in praznjenje evidence ni uspelo (${reason}).`,
+        error: "Arhiviranje varnostne kopije in praznjenje evidence ni uspelo.",
       },
       { status: 500 }
     );

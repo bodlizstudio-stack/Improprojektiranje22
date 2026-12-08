@@ -73,11 +73,10 @@ export async function GET(
   }
 
   const asciiName = toAsciiFallbackFilename(record.generatedFileName);
-  const encodedName = encodeURIComponent(record.generatedFileName);
-  const dispositionType =
-    request.nextUrl.searchParams.get("download") === "1"
-      ? "attachment"
-      : "inline";
+  const encodedName = encodeURIComponent(record.generatedFileName).replace(
+    /['()*]/g,
+    (ch) => `%${ch.charCodeAt(0).toString(16).toUpperCase()}`
+  );
 
   return new NextResponse(new Uint8Array(pdfBuffer), {
     status: 200,
@@ -85,7 +84,7 @@ export async function GET(
       "Content-Type": getMimeTypeForFileName(
         record.generatedFileName || record.originalFileName
       ),
-      "Content-Disposition": `${dispositionType}; filename="${asciiName}"; filename*=UTF-8''${encodedName}`,
+      "Content-Disposition": `attachment; filename="${asciiName}"; filename*=UTF-8''${encodedName}`,
       "X-Archive-Source": "local",
       "Cache-Control": "no-store",
     },

@@ -4,6 +4,27 @@ export const MAX_PDF_SIZE_BYTES = MAX_PDF_SIZE_MB * 1024 * 1024; // 50 MB
 // Čarobni bajti PDF datoteke: %PDF-
 const PDF_MAGIC_BYTES = [0x25, 0x50, 0x44, 0x46, 0x2d] as const;
 
+export const ALLOWED_UPLOAD_EXTENSIONS = [
+  ".pdf",
+  ".jpg",
+  ".jpeg",
+  ".png",
+  ".webp",
+  ".docx",
+  ".xlsx",
+  ".txt",
+  ".csv",
+  ".eml",
+  ".dxf",
+  ".dwg",
+] as const;
+
+export function isAllowedUploadExtension(ext: string): boolean {
+  return (ALLOWED_UPLOAD_EXTENSIONS as readonly string[]).includes(
+    ext.toLowerCase()
+  );
+}
+
 export const BLOCKED_EXECUTABLE_EXTENSIONS = [
   ".exe",
   ".bat",
@@ -30,6 +51,7 @@ export const TEXT_EXTRACTABLE_EXTENSIONS = [
   ".docx",
   ".xlsx",
   ".txt",
+  ".csv",
   ".eml",
   ".dxf",
 ] as const;
@@ -61,6 +83,49 @@ function hasPdfMagicHeader(buffer: Buffer): boolean {
   const scanLimit = Math.min(buffer.byteLength, 1024);
   return (
     buffer.subarray(0, scanLimit).indexOf(Buffer.from(PDF_MAGIC_BYTES)) !== -1
+  );
+}
+
+function hasJpegMagicHeader(buffer: Buffer): boolean {
+  return (
+    buffer.byteLength >= 3 &&
+    buffer[0] === 0xff &&
+    buffer[1] === 0xd8 &&
+    buffer[2] === 0xff
+  );
+}
+
+function hasPngMagicHeader(buffer: Buffer): boolean {
+  return (
+    buffer.byteLength >= 4 &&
+    buffer[0] === 0x89 &&
+    buffer[1] === 0x50 &&
+    buffer[2] === 0x4e &&
+    buffer[3] === 0x47
+  );
+}
+
+function hasWebpMagicHeader(buffer: Buffer): boolean {
+  return (
+    buffer.byteLength >= 12 &&
+    buffer[0] === 0x52 &&
+    buffer[1] === 0x49 &&
+    buffer[2] === 0x46 &&
+    buffer[3] === 0x46 &&
+    buffer[8] === 0x57 &&
+    buffer[9] === 0x45 &&
+    buffer[10] === 0x42 &&
+    buffer[11] === 0x50
+  );
+}
+
+function hasZipMagicHeader(buffer: Buffer): boolean {
+  return (
+    buffer.byteLength >= 4 &&
+    buffer[0] === 0x50 &&
+    buffer[1] === 0x4b &&
+    buffer[2] === 0x03 &&
+    buffer[3] === 0x04
   );
 }
 
@@ -177,10 +242,12 @@ export function validateUploadedDocumentBuffer(
     };
   }
 
-  if ((BLOCKED_EXECUTABLE_EXTENSIONS as readonly string[]).includes(extension)) {
+  if (!isAllowedUploadExtension(extension)) {
     return {
       valid: false,
-      error: `Varnostna zavrnitev: izvršljive datoteke (${extension}) niso dovoljene.`,
+      error: `Varnostna zavrnitev: vrsta datoteke (${
+        extension || "brez končnice"
+      }) ni na seznamu dovoljenih formatov.`,
       extension,
       isEmpty: !buffer || buffer.byteLength === 0,
       isPdf,
@@ -209,6 +276,44 @@ export function validateUploadedDocumentBuffer(
 
   const isEmpty = !buffer || buffer.byteLength === 0;
   const hasValidPdfHeader = isPdf && !isEmpty && hasPdfMagicHeader(buffer);
+
+  if (!isEmpty) {
+    let magicError: string | null = null;
+    if (isPdf && !hasValidPdfHeader) {
+      magicError =
+        "Varnostna zavrnitev: vsebina PDF datoteke ne ustreza veljavni PDF glavi (%PDF-).";
+    } else if ((extension === ".jpg" || extension === ".jpeg") && !hasJpegMagicHeader(buffer)) {
+      magicError =
+        "Varnostna zavrnitev: vsebina datoteke ne ustreza veljavnemu JPEG podpisu.";
+    } else if (extension === ".png" && !hasPngMagicHeader(buffer)) {
+      magicError =
+        "Varnostna zavrnitev: vsebina datoteke ne ustreza veljavnemu PNG podpisu.";
+    } else if (extension === ".webp" && !hasWebpMagicHeader(buffer)) {
+      magicError =
+        "Varnostna zavrnitev: vsebina datoteke ne ustreza veljavnemu WEBP podpisu.";
+    } else if (
+      (extension === ".docx" || extension === ".xlsx") &&
+      !hasZipMagicHeader(buffer)
+    ) {
+      magicError = `Varnostna zavrnitev: vsebina datoteke ne ustreza veljavni OOXML obliki (${extension}).`;
+    }
+
+    if (magicError) {
+      return {
+        valid: false,
+        error: magicError,
+        extension,
+        isEmpty: false,
+        isPdf,
+        isImage,
+        isTextExtractable: false,
+        isCad,
+        hasValidPdfHeader,
+        canRunAi: false,
+      };
+    }
+  }
+
   const isBinaryDxf =
     extension === ".dxf" && !isEmpty && isBinaryDxfBuffer(buffer);
   const isTextExtractable =

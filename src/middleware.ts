@@ -11,6 +11,54 @@ const PUBLIC_PATHS = new Set([
   "/api/login",
 ]);
 
+const MUTATION_METHODS = new Set(["POST", "PATCH", "PUT", "DELETE"]);
+
+function isSameOriginMutationRequest(request: NextRequest): boolean {
+  if (!MUTATION_METHODS.has(request.method.toUpperCase())) {
+    return true;
+  }
+
+  const allowedHosts = new Set<string>();
+  const forwardedHost = request.headers.get("x-forwarded-host")?.split(",")[0]?.trim().toLowerCase();
+  const hostHeader = request.headers.get("host")?.trim().toLowerCase();
+  const urlHost = request.nextUrl.host.trim().toLowerCase();
+
+  if (forwardedHost) allowedHosts.add(forwardedHost);
+  if (hostHeader) allowedHosts.add(hostHeader);
+  if (urlHost) allowedHosts.add(urlHost);
+
+  const secFetchSite = request.headers.get("sec-fetch-site")?.trim().toLowerCase();
+  if (secFetchSite && secFetchSite !== "same-origin" && secFetchSite !== "none") {
+    return false;
+  }
+
+  const originHeader = request.headers.get("origin")?.trim();
+  if (originHeader) {
+    try {
+      const originHost = new URL(originHeader).host.toLowerCase();
+      return allowedHosts.has(originHost);
+    } catch {
+      return false;
+    }
+  }
+
+  const refererHeader = request.headers.get("referer")?.trim();
+  if (refererHeader) {
+    try {
+      const refererHost = new URL(refererHeader).host.toLowerCase();
+      return allowedHosts.has(refererHost);
+    } catch {
+      return false;
+    }
+  }
+
+  if (!secFetchSite && request.cookies.has(SESSION_COOKIE_NAME)) {
+    return false;
+  }
+
+  return true;
+}
+
 function isStaticAsset(pathname: string): boolean {
   return (
     pathname.startsWith("/_next/") ||
@@ -26,6 +74,17 @@ export async function middleware(request: NextRequest) {
 
   if (isStaticAsset(pathname)) {
     return NextResponse.next();
+  }
+
+  if (
+    pathname.startsWith("/api/") &&
+    MUTATION_METHODS.has(request.method.toUpperCase()) &&
+    !isSameOriginMutationRequest(request)
+  ) {
+    return NextResponse.json(
+      { error: "Varnostna zavrnitev: neveljaven izvor zahteve." },
+      { status: 403 }
+    );
   }
 
   const token = request.cookies.get(SESSION_COOKIE_NAME)?.value;

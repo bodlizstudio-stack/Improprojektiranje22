@@ -1,5 +1,7 @@
 import {
   DEFAULT_COMPANIES,
+  isEmailDocumentContext,
+  isInternalInproEmailContext,
   isValidSlovenianDate,
   type AiRawExtraction,
   type CompanyOption,
@@ -48,13 +50,23 @@ function detectCompanyFromText(
   const pool = companies.length > 0 ? companies : DEFAULT_COMPANIES;
   const upper = text.toUpperCase();
 
+  let bestMatch: CompanyOption | null = null;
+  let bestLength = 0;
+
   for (const company of pool) {
-    if (upper.includes(company.name.toUpperCase())) return company;
-    for (const alias of company.aliases) {
-      if (alias && upper.includes(alias.toUpperCase())) return company;
+    for (const candidate of [company.name, ...company.aliases]) {
+      const candidateUpper = candidate.trim().toUpperCase();
+      if (
+        candidateUpper &&
+        upper.includes(candidateUpper) &&
+        candidateUpper.length > bestLength
+      ) {
+        bestMatch = company;
+        bestLength = candidateUpper.length;
+      }
     }
   }
-  return null;
+  return bestMatch;
 }
 
 function detectDocumentType(
@@ -62,6 +74,10 @@ function detectDocumentType(
   fileName: string,
   matchedCompany: CompanyOption | null
 ): VrstaDokumenta {
+  if (isEmailDocumentContext(fileName, text)) {
+    return isInternalInproEmailContext(text) ? "DOPIS" : "POŠTA";
+  }
+
   const combined = `${fileName}\n${text}`.toUpperCase();
 
   const isIssuedExplicit =
@@ -268,6 +284,7 @@ export function extractWithMockAdapter({
     companies,
     "mock",
     "Testni način (lokalna pravila)",
-    textExtracted
+    textExtracted,
+    { fileName, sourceText: text }
   );
 }

@@ -6,6 +6,7 @@ import {
   verifySessionToken,
 } from "@/lib/security/session";
 import { validateXlsxBuffer } from "@/lib/security/xlsx-validator";
+import { inspectZipArchiveLimits, ZipLimitError } from "@/lib/security/zip-guard";
 
 export const runtime = "nodejs";
 
@@ -106,6 +107,20 @@ export async function POST(request: NextRequest) {
   if (!validation.valid) {
     return NextResponse.json(
       { error: validation.error ?? "Neveljavna Excel datoteka." },
+      { status: 400 }
+    );
+  }
+
+  try {
+    await inspectZipArchiveLimits(buffer);
+  } catch (err) {
+    return NextResponse.json(
+      {
+        error:
+          err instanceof ZipLimitError
+            ? err.message
+            : "Excel datoteka presega varnostne omejitve arhiva.",
+      },
       { status: 400 }
     );
   }

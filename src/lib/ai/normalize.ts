@@ -1,11 +1,23 @@
 import {
+  appendEmailSuffixIfNeeded,
   checkInvoiceMath,
+  cleanRecipientLegalForm,
   computeMesecObracuna,
+  deduplicateServiceDescription,
   DEFAULT_COMPANIES,
+  findSuspiciousYearInDescription,
+  formatSuspiciousYearWarning,
+  GENERIC_HANDWRITING_DESCRIPTION_WARNING,
   getTodaySlovenianDate,
+  hasEmailAddressHeaders,
+  isEmailDocumentContext,
+  isGenericHandwritingDescription,
+  isInternalInproEmailContext,
   isInvoiceType,
+  isLikelyInternalEmailRecipient,
   isOwnCompanyName,
   isValidSlovenianDate,
+  normalizeDatesInDescription,
   OWN_COMPANY_RECIPIENT_WARNING,
   truncateServiceDescription,
   UNCERTAIN_FIELD_NAMES,
@@ -58,27 +70,79 @@ function normalizeCompany(
 /**
  * Pretvori surovi AI odgovor (validiran z AiRawExtractionSchema) v popoln osnutek polj z opozorili in zaupanjem.
  */
+export interface NormalizeExtractionContext {
+  fileName?: string;
+  sourceText?: string;
+  isEmail?: boolean;
+}
+
 export function normalizeRawExtractionToResult(
   raw: AiRawExtraction,
   companies: CompanyOption[],
   provider: AiProviderMode,
   providerLabel: string,
-  textExtracted: boolean
+  textExtracted: boolean,
+  context?: NormalizeExtractionContext
 ): ExtractionResult {
   const pool = companies.length > 0 ? companies : DEFAULT_COMPANIES;
   const fallbackCompany =
     pool.find((c) => c.code === "2") ?? pool[0] ?? DEFAULT_COMPANIES[0]!;
 
-  const naslovnik = (raw.naslovnik ?? "").trim().toUpperCase();
-  const vrstaStoritve = truncateServiceDescription(raw.vrstaStoritve ?? "", 65);
+  const rawNaslovnikUpper = (raw.naslovnik ?? "").trim().toUpperCase();
+  const naslovnik = cleanRecipientLegalForm(rawNaslovnikUpper);
+  const naslovnikIsOwnCompany =
+    isOwnCompanyName(rawNaslovnikUpper, pool) ||
+    isOwnCompanyName(naslovnik, pool);
+
+  const detectedEmail =
+    Boolean(context?.isEmail) ||
+    isEmailDocumentContext(context?.fileName, context?.sourceText);
+  const internalEmailByHeaders = isInternalInproEmailContext(
+    context?.sourceText
+  );
+  const hasHeaders = hasEmailAddressHeaders(context?.sourceText);
+  const allowAiInternalDopis =
+    !hasHeaders &&
+    raw.vrstaDokumenta === "DOPIS" &&
+    isLikelyInternalEmailRecipient(rawNaslovnikUpper, naslovnik, pool);
+  const isInternalEmail =
+    detectedEmail && (internalEmailByHeaders || allowAiInternalDopis);
+
+  const vrstaDokumenta: VrstaDokumenta = detectedEmail
+    ? isInternalEmail
+      ? "DOPIS"
+      : "POŠTA"
+    : (raw.vrstaDokumenta ?? "POŠTA");
+  const dedupedDescription = deduplicateServiceDescription(
+    raw.vrstaStoritve ?? "",
+    naslovnik
+  );
+  const datedDescription = normalizeDatesInDescription(dedupedDescription);
+  const vrstaStoritve =
+    detectedEmail && (vrstaDokumenta === "POŠTA" || vrstaDokumenta === "DOPIS")
+      ? appendEmailSuffixIfNeeded(vrstaDokumenta, datedDescription, true, 65)
+      : truncateServiceDescription(datedDescription, 65);
+
+  const fzcoContext = `${raw.podjetje ?? ""} ${context?.sourceText ?? ""} ${context?.fileName ?? ""}`;
+  const isInproFzco =
+    /\b(?:INPRO\s*22\s+INNOVATIVE\s+DESIGN|ENPRO\s*22\s+INNOVATIVE\s+DESIGN|INNOVATIVE\s+DESIGN\s+FZCO|INPRO\s*22?\s+FZCO)\b/i.test(
+      fzcoContext
+    ) ||
+    (/\bFZCO\b/i.test(fzcoContext) && /\b(?:INPRO|ENPRO)\b/i.test(fzcoContext));
 
   const boatOrMalinContext = `${naslovnik} ${vrstaStoritve}`;
   const isBoatOrMalin =
-    /\b(ČOLN|COLNA|PRIVEZ|HOTEL\s+MALIN|MIKIČ|MIKIC)\b/i.test(
+    /(?:^|[^\p{L}\p{N}])(ČOLN\p{L}*|COLNA?|PRIVEZ\p{L}*|HOTEL\s+MALIN|MIKIČ|MIKIC)(?=$|[^\p{L}\p{N}])/iu.test(
       boatOrMalinContext
     );
 
   let matchedCompany = normalizeCompany(raw.podjetje, pool);
+  if (isInproFzco && (!matchedCompany || matchedCompany.code === "2")) {
+    const fzcoCompany = pool.find((c) => c.code === "3");
+    if (fzcoCompany) {
+      matchedCompany = fzcoCompany;
+    }
+  }
   if (isBoatOrMalin && (!matchedCompany || matchedCompany.code === "2")) {
     const inovativno = pool.find((c) => c.code === "4");
     if (inovativno) {
@@ -92,7 +156,6 @@ export function normalizeRawExtractionToResult(
   const datumPrejema = validDate ? rawDate : getTodaySlovenianDate();
   const mesecObracuna = computeMesecObracuna(datumPrejema);
 
-  const vrstaDokumenta: VrstaDokumenta = raw.vrstaDokumenta ?? "POŠTA";
   const invoiceDoc = isInvoiceType(vrstaDokumenta);
 
   const stDobaviteljeveFakture = invoiceDoc
@@ -137,9 +200,16 @@ export function normalizeRawExtractionToResult(
     zalozenaSredstva: raw.zalozenaSredstva ?? "",
   };
 
-  const naslovnikIsOwnCompany = isOwnCompanyName(naslovnik, pool);
   const naslovnikMissing =
     !naslovnik || naslovnik === "NEZNANO" || naslovnikIsOwnCompany;
+  const suspiciousYear = findSuspiciousYearInDescription(
+    vrstaStoritve,
+    datumPrejema
+  );
+  const genericHandwritingDesc = isGenericHandwritingDescription(
+    vrstaDokumenta,
+    vrstaStoritve
+  );
 
   const confidence: FieldConfidenceMap = {
     datumPrejema: validDate ? "high" : "low",
@@ -160,11 +230,14 @@ export function normalizeRawExtractionToResult(
           : "low"
         : "high",
     naslovnik: naslovnikMissing ? "low" : "high",
-    vrstaStoritve: invoiceDoc
-      ? "high"
-      : vrstaStoritve.length > 0
-      ? "high"
-      : "low",
+    vrstaStoritve:
+      suspiciousYear !== null || genericHandwritingDesc
+        ? "low"
+        : invoiceDoc
+        ? "high"
+        : vrstaStoritve.length > 0
+        ? "high"
+        : "low",
     neto: invoiceDoc ? (neto !== null ? "high" : "low") : "high",
     ddv: invoiceDoc ? (ddv !== null ? "high" : "medium") : "high",
     bruto: invoiceDoc ? (bruto !== null ? "high" : "low") : "high",
@@ -176,7 +249,13 @@ export function normalizeRawExtractionToResult(
   if (!validDate) missingFields.push("datumPrejema");
   if (!matchedCompany) missingFields.push("podjetje");
   if (naslovnikMissing) missingFields.push("naslovnik");
-  if (!invoiceDoc && !vrstaStoritve) missingFields.push("vrstaStoritve");
+  if (
+    (!invoiceDoc && !vrstaStoritve) ||
+    suspiciousYear !== null ||
+    genericHandwritingDesc
+  ) {
+    missingFields.push("vrstaStoritve");
+  }
   if (vrstaDokumenta === "P_RAČUN" && !stDobaviteljeveFakture) {
     missingFields.push("stDobaviteljeveFakture");
   }
@@ -205,6 +284,12 @@ export function normalizeRawExtractionToResult(
   }
   if (naslovnikIsOwnCompany) {
     warnings.push(OWN_COMPANY_RECIPIENT_WARNING);
+  }
+  if (suspiciousYear !== null) {
+    warnings.push(formatSuspiciousYearWarning(suspiciousYear));
+  }
+  if (genericHandwritingDesc) {
+    warnings.push(GENERIC_HANDWRITING_DESCRIPTION_WARNING);
   }
 
   const mathCheck = checkInvoiceMath(neto, ddv, bruto);

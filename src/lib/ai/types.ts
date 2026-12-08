@@ -32,8 +32,12 @@ export function isAllowedGeminiModel(
 
 export type QueueSpeedMode = "auto" | "fast" | "free_safe";
 
+export const DEFAULT_QUEUE_SPEED: QueueSpeedMode = "auto";
+
+export const QUEUE_SPEED_MIGRATION_VERSION = 2;
+
 export const QUEUE_DELAY_BY_SPEED: Record<QueueSpeedMode, number> = {
-  auto: 800,
+  auto: 600,
   fast: 500,
   free_safe: 13_000,
 };

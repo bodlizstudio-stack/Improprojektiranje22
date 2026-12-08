@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from "next/server";
 import {
   computeDatumA,
   computeMesecObracuna,
+  DEFAULT_COMPANIES,
   DocumentMetadataSchema,
   FILENAME_CASE_STYLES,
   generateDocumentFilename,
@@ -132,14 +133,25 @@ export async function PATCH(
     );
   }
 
+  const patchPodjetje =
+    typeof patchObj.podjetje === "string"
+      ? patchObj.podjetje.trim()
+      : existing.podjetje;
+  const resolvedSifra =
+    typeof patchObj.sifraPodjetja === "string" && patchObj.sifraPodjetja.trim()
+      ? patchObj.sifraPodjetja.trim()
+      : DEFAULT_COMPANIES.find(
+          (c) => c.name.toUpperCase() === patchPodjetje.toUpperCase()
+        )?.code ?? existing.sifraPodjetja;
+
   const mergedCandidate = {
     id: patchObj.id ?? existing.docId,
     datumA: patchObj.datumA ?? existing.datumA,
     datumPrejema: patchObj.datumPrejema ?? existing.datumPrejema,
     mesecObracuna: patchObj.mesecObracuna ?? existing.mesecObracuna,
     vrstaDokumenta: patchObj.vrstaDokumenta ?? existing.vrstaDokumenta,
-    podjetje: patchObj.podjetje ?? existing.podjetje,
-    sifraPodjetja: patchObj.sifraPodjetja ?? existing.sifraPodjetja,
+    podjetje: patchPodjetje,
+    sifraPodjetja: resolvedSifra,
     stInterneFakture:
       patchObj.stInterneFakture ?? existing.stInterneFakture,
     stDobaviteljeveFakture:

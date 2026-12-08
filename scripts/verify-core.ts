@@ -5,7 +5,32 @@ import path from "node:path";
 import ExcelJS from "exceljs";
 import JSZip from "jszip";
 import { extractText } from "unpdf";
-import { buildRenamedZipArchive } from "../src/lib/zip-builder";
+import {
+  buildRenamedZipArchive,
+} from "../src/lib/zip-builder";
+import {
+  expandZipArchiveBytes,
+  readFileBytesReliably,
+} from "../src/lib/upload-reader";
+import {
+  completeBatchTimer,
+  computeBatchElapsedMs,
+  findNextDocumentUidAfterConfirm,
+  formatBatchDuration,
+  formatElapsedSeconds,
+  INITIAL_BATCH_TIMER_STATE,
+  migrateWorkspaceQueueSpeed,
+  pauseBatchTimer,
+  resetBatchTimer,
+  resumeBatchTimer,
+  startBatchTimer,
+} from "../src/lib/workspace-helpers";
+import {
+  buildDocumentRowValues,
+  buildExcelWorkbook,
+  ensureExcelColumnWidths,
+  sanitizeExcelCellText,
+} from "../src/lib/excel-export";
 import { extractWithMockAdapter } from "../src/lib/ai/mock-adapter";
 import { parseNamingRuleLocally } from "../src/lib/ai/naming-rule";
 import { normalizeRawExtractionToResult } from "../src/lib/ai/normalize";
@@ -13,26 +38,37 @@ import { buildExtractionSystemPrompt } from "../src/lib/ai/prompt";
 import { createDemoPdfFiles } from "../src/lib/demo-pdfs";
 import {
   AiRawExtractionSchema,
+  appendEmailSuffixIfNeeded,
   checkInvoiceMath,
+  cleanRecipientLegalForm,
   computeDatumA,
   computeMesecObracuna,
+  deduplicateServiceDescription,
   DEFAULT_COMPANIES,
   DEFAULT_FILENAME_RULE,
   deriveDateFields,
   DocumentMetadataSchema,
+  ExportExcelRequestSchema,
   ExportZipDraftManifestSchema,
   ExportZipJsonRequestSchema,
   ExportZipManifestSchema,
+  findSuspiciousYearInDescription,
   formatAmountForFilename,
+  formatSuspiciousYearWarning,
+  GENERIC_HANDWRITING_DESCRIPTION_WARNING,
   generateDocumentFilename,
   getActiveFilenameOptions,
+  isGenericHandwritingDescription,
+  isInternalInproEmailContext,
   isoDateToSlovenianDate,
   isOwnCompanyName,
   migrateCompaniesRegistry,
+  normalizeDatesInDescription,
   OWN_COMPANY_RECIPIENT_WARNING,
   sanitizeFilenameSegment,
   slovenianDateToUtcDate,
   truncateServiceDescription,
+  type DocumentMetadata,
 } from "../src/lib/schemas/document";
 import { hashPasswordPbkdf2, verifyPassword, verifyAccessCode } from "../src/lib/security/password";
 import {
@@ -55,7 +91,14 @@ import {
   validatePdfBuffer,
   validateUploadedDocumentBuffer,
 } from "../src/lib/security/pdf-validator";
-import { extractTextFromOfficeOrTextBuffer } from "../src/lib/security/text-extractor";
+import {
+  extractTextFromOfficeOrTextBuffer,
+} from "../src/lib/security/text-extractor";
+import { getClientIp } from "../src/lib/security/rate-limit";
+import {
+  inspectZipArchiveLimits,
+  ZipLimitError,
+} from "../src/lib/security/zip-guard";
 import {
   getAiUsageSnapshot,
   recordAiUsageEvent,
@@ -63,8 +106,10 @@ import {
 } from "../src/lib/storage/ai-usage";
 import {
   buildArchiveRelativePath,
+  movePdfInLocalArchive,
   readPdfFromLocalArchive,
   resolveSafeArchivePath,
+  savePdfToLocalArchive,
 } from "../src/lib/storage/local-archive";
 import {
   archiveAndClearLocalLedger,
@@ -231,7 +276,7 @@ async function run() {
   assert.equal(res1.fields.podjetje, "INPRO GROUP D.O.O.");
   assert.equal(res1.fields.sifraPodjetja, "2");
   assert.equal(res1.fields.stDobaviteljeveFakture, "412/3");
-  assert.equal(res1.fields.naslovnik, "GEO-MERITVE GEODETSKE STORITVE D.O.O.");
+  assert.equal(res1.fields.naslovnik, "GEO-MERITVE GEODETSKE STORITVE");
   assert.equal(res1.fields.neto, 650);
   assert.equal(res1.fields.ddv, 143);
   assert.equal(res1.fields.bruto, 793);
@@ -904,12 +949,21 @@ async function run() {
   ];
   const migratedFirst = migrateCompaniesRegistry(legacySavedCompanies);
   assert.equal(migratedFirst.migrated, true);
+  assert.equal(migratedFirst.companies.length, 4);
+  assert.equal(migratedFirst.companies[0]?.code, "2");
   assert.equal(migratedFirst.companies[0]?.name, "INPRO GROUP D.O.O.");
   assert.ok(migratedFirst.companies[0]?.aliases.includes("INPRO 22 D.O.O."));
   assert.ok(migratedFirst.companies[0]?.aliases.includes("PROJEKTIVA 26 D.O.O."));
-  assert.equal(migratedFirst.companies[1]?.name, "INOVATIVNO PROJEKTIRANJE 22");
+  assert.equal(migratedFirst.companies[1]?.code, "3");
   assert.equal(
-    migratedFirst.companies[2]?.name,
+    migratedFirst.companies[1]?.name,
+    "INPRO 22 INNOVATIVE DESIGN FZCO"
+  );
+  assert.equal(migratedFirst.companies[2]?.code, "4");
+  assert.equal(migratedFirst.companies[2]?.name, "INOVATIVNO PROJEKTIRANJE 22");
+  assert.equal(migratedFirst.companies[3]?.code, "5");
+  assert.equal(
+    migratedFirst.companies[3]?.name,
     "INOVATIVNO PROJEKTIRANJE 22, SLO"
   );
 
@@ -1426,6 +1480,1059 @@ async function run() {
     if (prevAccessCodeForMode === undefined) delete process.env.ACCESS_CODE;
     else process.env.ACCESS_CODE = prevAccessCodeForMode;
   }
+
+  console.log("22. Preverjanje normalizacije imen, ', EMAIL', opozoril letnice/rokopisa in Excel izvoza...");
+  assert.equal(cleanRecipientLegalForm("ROLTEK D.O.O"), "ROLTEK");
+  assert.equal(cleanRecipientLegalForm("ROLTEK D.O.O."), "ROLTEK");
+  assert.equal(cleanRecipientLegalForm("STEKLARNA ROGAŠKA D.O.O."), "STEKLARNA ROGAŠKA");
+  assert.equal(cleanRecipientLegalForm("TOČKA NEPREMIČNIN D.O.O."), "TOČKA NEPREMIČNIN");
+  assert.equal(cleanRecipientLegalForm("SAM D.O.O. DOMŽALE"), "SAM DOMŽALE");
+
+  assert.equal(
+    deduplicateServiceDescription("POTRDILO O PLAČILU, ROLTEK", "ROLTEK"),
+    "POTRDILO O PLAČILU"
+  );
+  assert.equal(
+    deduplicateServiceDescription("FINANCE, STEKLARNA ROGAŠKA", "STEKLARNA ROGAŠKA"),
+    "FINANCE"
+  );
+  assert.equal(
+    deduplicateServiceDescription("SESTANEK V KOPRU, KOPER", "MILAN KOSTREVC"),
+    "SESTANEK V KOPRU"
+  );
+  assert.equal(
+    deduplicateServiceDescription("PZI MEŽIK, MEŽIK", "JANKO MEŽIK"),
+    "PZI MEŽIK"
+  );
+  assert.equal(
+    deduplicateServiceDescription("ZALOŽENA SREDSTVA, ANTON GLAVAČ", "ANTON GLAVAČ"),
+    "ZALOŽENA SREDSTVA"
+  );
+
+  // Odstranitev pravne oblike, podvajanja in samodejni ", EMAIL" v normalizeRawExtractionToResult
+  const normEmail = normalizeRawExtractionToResult(
+    {
+      datumPrejema: "16.11.2026",
+      vrstaDokumenta: "POŠTA",
+      podjetje: "INPRO GROUP D.O.O.",
+      naslovnik: "ROLTEK D.O.O",
+      vrstaStoritve: "POTRDILO O PLAČILU, ROLTEK D.O.O.",
+    },
+    DEFAULT_COMPANIES,
+    "gemini",
+    "Gemini",
+    true,
+    { fileName: "Gmail - Potrdilo o plačilu.pdf" }
+  );
+  assert.equal(normEmail.fields.naslovnik, "ROLTEK");
+  assert.equal(normEmail.fields.vrstaStoritve, "POTRDILO O PLAČILU, EMAIL");
+
+  const normEml = normalizeRawExtractionToResult(
+    {
+      datumPrejema: "16.11.2026",
+      vrstaDokumenta: "DOPIS",
+      podjetje: "INPRO GROUP D.O.O.",
+      naslovnik: "UE DOMŽALE",
+      vrstaStoritve: "DOPOLNITEV VLOGE, EMAIL",
+    },
+    DEFAULT_COMPANIES,
+    "gemini",
+    "Gemini",
+    true,
+    { fileName: "Dopolnitev.eml" }
+  );
+  assert.equal(normEml.fields.vrstaDokumenta, "POŠTA");
+  assert.equal(normEml.fields.vrstaStoritve, "DOPOLNITEV VLOGE, EMAIL");
+
+  // Izpis Gmaila s predlogom DOPIS se mora samodejno spremeniti v POŠTA z ', EMAIL'
+  const normGmailDopis = normalizeRawExtractionToResult(
+    {
+      datumPrejema: "16.11.2026",
+      vrstaDokumenta: "DOPIS",
+      podjetje: "INPRO GROUP D.O.O.",
+      naslovnik: "UE DOMŽALE",
+      vrstaStoritve: "DOPOLNITEV VLOGE UE DOMŽALE",
+    },
+    DEFAULT_COMPANIES,
+    "gemini",
+    "Gemini",
+    true,
+    { fileName: "Gmail - Dopolnitev vloge UE Domžale.pdf" }
+  );
+  assert.equal(normGmailDopis.fields.vrstaDokumenta, "POŠTA");
+  assert.equal(
+    normGmailDopis.fields.vrstaStoritve,
+    "DOPOLNITEV VLOGE UE DOMŽALE, EMAIL"
+  );
+
+  // Običajen račun z naslovom "Izdan račun" (brez e-mail ozadja) ostane P_RAČUN
+  const normPlainInvoice = normalizeRawExtractionToResult(
+    {
+      datumPrejema: "16.11.2026",
+      vrstaDokumenta: "P_RAČUN",
+      podjetje: "INPRO GROUP D.O.O.",
+      naslovnik: "SAM D.O.O. DOMŽALE",
+      stDobaviteljeveFakture: "PRA26 004794",
+      vrstaStoritve: "",
+      neto: 100,
+      ddv: 22,
+      bruto: 122,
+    },
+    DEFAULT_COMPANIES,
+    "gemini",
+    "Gemini",
+    true,
+    { fileName: "Izdan račun PRA26 004794.pdf" }
+  );
+  assert.equal(normPlainInvoice.fields.vrstaDokumenta, "P_RAČUN");
+  assert.equal(normPlainInvoice.fields.naslovnik, "SAM DOMŽALE");
+  assert.equal(normPlainInvoice.fields.vrstaStoritve, "");
+
+  // Sumljiva letnica v opisu vs katastrske številke in običajne razlike <= 1 leta
+  assert.equal(
+    findSuspiciousYearInDescription("ODLOČBA IZ 2016, OBČINA DOMŽALE", "16.11.2026"),
+    2016
+  );
+  assert.equal(
+    findSuspiciousYearInDescription("KATASTER STAVBA 1943-521, PARCELA 1245/2", "16.11.2026"),
+    null
+  );
+  assert.equal(
+    findSuspiciousYearInDescription("PORAČUN ZA 2025", "16.01.2026"),
+    null
+  );
+
+  const normSuspiciousYear = normalizeRawExtractionToResult(
+    {
+      datumPrejema: "16.11.2026",
+      vrstaDokumenta: "POŠTA",
+      podjetje: "INPRO GROUP D.O.O.",
+      naslovnik: "OBČINA DOMŽALE",
+      vrstaStoritve: "ZAPISNIK 2016",
+    },
+    DEFAULT_COMPANIES,
+    "gemini",
+    "Gemini",
+    true
+  );
+  assert.ok(normSuspiciousYear.missingFields.includes("vrstaStoritve"));
+  assert.ok(
+    normSuspiciousYear.warnings.includes(formatSuspiciousYearWarning(2016))
+  );
+
+  // Generičen opis rokopisa brez datuma ali projekta
+  assert.equal(isGenericHandwritingDescription("POŠTA", "ROČNI ZAPIS"), true);
+  assert.equal(
+    isGenericHandwritingDescription("POŠTA", "ZAPISKI, ROČNI ZAPIS"),
+    true
+  );
+  assert.equal(
+    isGenericHandwritingDescription("POŠTA", "DNE 02.12.2026"),
+    false
+  );
+  const normGenericHandwriting = normalizeRawExtractionToResult(
+    {
+      datumPrejema: "16.11.2026",
+      vrstaDokumenta: "POŠTA",
+      podjetje: "INPRO GROUP D.O.O.",
+      naslovnik: "DEDNA GORA",
+      vrstaStoritve: "ROČNI ZAPISKI",
+    },
+    DEFAULT_COMPANIES,
+    "gemini",
+    "Gemini",
+    true
+  );
+  assert.ok(normGenericHandwriting.missingFields.includes("vrstaStoritve"));
+  assert.ok(
+    normGenericHandwriting.warnings.includes(
+      GENERIC_HANDWRITING_DESCRIPTION_WARNING
+    )
+  );
+
+  // Excel izvoz: širina stolpca G >= 22 ter autoFilter čez vse vrstice tabele
+  const sampleExcelDocs: DocumentMetadata[] = [
+    {
+      id: 70001,
+      datumA: "2026-11-16",
+      datumPrejema: "16.11.2026",
+      mesecObracuna: "1.11.2026",
+      vrstaDokumenta: "P_RAČUN",
+      podjetje: "INPRO GROUP D.O.O.",
+      sifraPodjetja: "2",
+      stInterneFakture: "PRA26 004794",
+      stDobaviteljeveFakture: "PRA26 004794",
+      naslovnik: "ROLTEK",
+      vrstaStoritve: "",
+      neto: 100,
+      ddv: 22,
+      bruto: 122,
+      placano: "",
+      zalozenaSredstva: "",
+      fileExtension: ".pdf",
+    },
+    {
+      id: 70002,
+      datumA: "2026-11-16",
+      datumPrejema: "16.11.2026",
+      mesecObracuna: "1.11.2026",
+      vrstaDokumenta: "POŠTA",
+      podjetje: "INPRO GROUP D.O.O.",
+      sifraPodjetja: "2",
+      stInterneFakture: "",
+      stDobaviteljeveFakture: "",
+      naslovnik: "UE DOMŽALE",
+      vrstaStoritve: "ODLOČBA, JANA SMOLNIKAR, EMAIL",
+      neto: null,
+      ddv: null,
+      bruto: null,
+      placano: "",
+      zalozenaSredstva: "",
+      fileExtension: ".pdf",
+    },
+  ];
+  const exportedWb = buildExcelWorkbook(sampleExcelDocs);
+  const exportedSheet = exportedWb.getWorksheet("Evidenca dokumentov");
+  assert.ok(exportedSheet, "Delovni list Evidenca dokumentov mora obstajati");
+  assert.ok(
+    (exportedSheet.getColumn(7).width ?? 0) >= 22,
+    "Stolpec G (ŠT DOB. FAKTURE) mora imeti širino >= 22"
+  );
+  assert.equal(exportedSheet.autoFilter, "A1:Q3");
+
+  console.log(
+    "23. Preverjanje ', EMAIL' pri dolgih opisih, podčrtajev '_', šifre ČOLN, širine stolpca G in naknadnega urejanja..."
+  );
+
+  // 23.1 Ohranitev ', EMAIL' pri dolgem opisu (75+ znakov)
+  const longEmailDesc =
+    "OBVESTILO O DOPOLNITVI GRADBENE DOKUMENTACIJE ZA PROJEKT KOLESARSKA POT DOMŽALE IN OKOLICA";
+  const longWithEmail = appendEmailSuffixIfNeeded("POŠTA", longEmailDesc, true, 65);
+  assert.ok(
+    longWithEmail.endsWith(", EMAIL"),
+    `Dolg opis mora končati z ', EMAIL', dobljeno: ${longWithEmail}`
+  );
+  assert.ok(
+    longWithEmail.length <= 65,
+    `Skrajšan opis z ', EMAIL' mora biti <= 65 znakov, dobljeno: ${longWithEmail.length}`
+  );
+
+  const normLongEmail = normalizeRawExtractionToResult(
+    {
+      datumPrejema: "16.11.2026",
+      vrstaDokumenta: "POŠTA",
+      podjetje: "INPRO GROUP D.O.O.",
+      naslovnik: "UE DOMŽALE",
+      vrstaStoritve: longEmailDesc,
+    },
+    DEFAULT_COMPANIES,
+    "gemini",
+    "Gemini",
+    true,
+    { fileName: "Gmail - Dopolnitev dokumentacije.pdf" }
+  );
+  assert.ok(normLongEmail.fields.vrstaStoritve.endsWith(", EMAIL"));
+  assert.ok(normLongEmail.fields.vrstaStoritve.length <= 65);
+
+  // 23.2 Zamenjava '_' s presledkom v naslovnik / vrstaStoritve ob ohranitvi P_RAČUN / I_RAČUN
+  const normUnderscore = normalizeRawExtractionToResult(
+    {
+      datumPrejema: "16.11.2026",
+      vrstaDokumenta: "P_RAČUN",
+      podjetje: "INPRO GROUP D.O.O.",
+      stDobaviteljeveFakture: "1234",
+      naslovnik: "TRGOVINA_TEST D.O.O.",
+      vrstaStoritve: "HIŠA_VIC DOLGI MOST LJ",
+      neto: 10,
+      ddv: 2.2,
+      bruto: 12.2,
+    },
+    DEFAULT_COMPANIES,
+    "gemini",
+    "Gemini",
+    true
+  );
+  assert.equal(normUnderscore.fields.naslovnik, "TRGOVINA TEST");
+  assert.equal(normUnderscore.fields.vrstaStoritve, "HIŠA VIC DOLGI MOST LJ");
+
+  const parsedUnderscoreMeta = DocumentMetadataSchema.parse({
+    id: 70003,
+    datumA: "2026-11-16",
+    datumPrejema: "16.11.2026",
+    mesecObracuna: "1.11.2026",
+    vrstaDokumenta: "P_RAČUN",
+    podjetje: "INPRO GROUP D.O.O.",
+    sifraPodjetja: "2",
+    stInterneFakture: "1234",
+    stDobaviteljeveFakture: "1234",
+    naslovnik: "HIŠA_VIC",
+    vrstaStoritve: "OBNOVA_FASADE_LJ",
+    neto: 100,
+    ddv: 22,
+    bruto: 122,
+    placano: "",
+    zalozenaSredstva: "",
+    fileExtension: ".pdf",
+  });
+  assert.equal(parsedUnderscoreMeta.naslovnik, "HIŠA VIC");
+  assert.equal(parsedUnderscoreMeta.vrstaStoritve, "OBNOVA FASADE LJ");
+  const filenameWithUnderscoreCleaned = generateDocumentFilename({
+    ...parsedUnderscoreMeta,
+    naslovnik: "HIŠA_VIC",
+    vrstaStoritve: "OBNOVA_FASADE_LJ",
+  });
+  assert.ok(filenameWithUnderscoreCleaned.includes("_P_RAČUN_"));
+  assert.ok(filenameWithUnderscoreCleaned.includes("_HIŠA VIC_OBNOVA FASADE LJ_"));
+
+  // 23.3 ČOLN -> samodejna šifra 4 (INOVATIVNO PROJEKTIRANJE 22)
+  const normColn = normalizeRawExtractionToResult(
+    {
+      datumPrejema: "16.11.2026",
+      vrstaDokumenta: "POŠTA",
+      podjetje: "INPRO GROUP D.O.O.",
+      naslovnik: "ČOLN",
+      vrstaStoritve: "ZAPISKI PRIVEZ",
+    },
+    DEFAULT_COMPANIES,
+    "gemini",
+    "Gemini",
+    true
+  );
+  assert.equal(normColn.fields.sifraPodjetja, "4");
+  assert.equal(normColn.fields.podjetje, "INOVATIVNO PROJEKTIRANJE 22");
+
+  // 23.4 Širina stolpca G >= 22 tudi pri dopisu v obstoječ uvožen delovni zvezek
+  const narrowImportWb = new ExcelJS.Workbook();
+  const narrowSheet = narrowImportWb.addWorksheet("List1");
+  narrowSheet.getColumn(6).width = 12;
+  narrowSheet.getColumn(7).width = 12;
+  ensureExcelColumnWidths(narrowSheet);
+  assert.ok((narrowSheet.getColumn(6).width ?? 0) >= 22);
+  assert.ok((narrowSheet.getColumn(7).width ?? 0) >= 22);
+
+  // 23.5 Naknadna posodobitev potrjenega dokumenta v lokalnem arhivu + evidenci
+  const editTestDir = await fs.mkdtemp(
+    path.join(os.tmpdir(), "inpro-post-edit-")
+  );
+  const editArchiveDir = path.join(editTestDir, "arhiv");
+  const editLedgerPath = path.join(editTestDir, "evidenca.json");
+  const prevDriveDirForEdit = process.env.DRIVE_ARCHIVE_DIR;
+  try {
+    process.env.DRIVE_ARCHIVE_DIR = editArchiveDir;
+    const samplePdfBytes = Buffer.from("%PDF-1.4\n%post-edit-test\n", "utf8");
+    const initialMeta: DocumentMetadata = {
+      id: 70099,
+      datumA: "2026-11-10",
+      datumPrejema: "10.11.2026",
+      mesecObracuna: "1.11.2026",
+      vrstaDokumenta: "P_RAČUN",
+      podjetje: "INPRO GROUP D.O.O.",
+      sifraPodjetja: "2",
+      stInterneFakture: "R-100",
+      stDobaviteljeveFakture: "R-100",
+      naslovnik: "ROLTEK",
+      vrstaStoritve: "ROLOTEH",
+      neto: 100,
+      ddv: 22,
+      bruto: 122,
+      placano: "",
+      zalozenaSredstva: "",
+      fileExtension: ".dxf",
+    };
+    const oldFilename = generateDocumentFilename(initialMeta);
+    assert.ok(oldFilename.endsWith(".dxf"));
+
+    const savedArch = await savePdfToLocalArchive(
+      initialMeta.datumPrejema,
+      oldFilename,
+      samplePdfBytes
+    );
+    if (!savedArch.ok) throw new Error(savedArch.warning);
+    assert.equal(savedArch.ok, true);
+
+    const createdRec = await upsertLocalDocument(
+      {
+        metadata: initialMeta,
+        originalFileName: "nacrt_v1.dxf",
+        generatedFileName: oldFilename,
+        localArchiveRelPath: savedArch.relativePath,
+        fileSizeBytes: samplePdfBytes.byteLength,
+      },
+      editLedgerPath
+    );
+
+    const updatedMeta: DocumentMetadata = {
+      ...initialMeta,
+      datumPrejema: "18.12.2026",
+      datumA: computeDatumA("18.12.2026"),
+      mesecObracuna: computeMesecObracuna("18.12.2026"),
+      naslovnik: "ROLTEK POSODOBLJENO",
+      vrstaStoritve: "NOV OPIS",
+      placano: "plačano",
+    };
+    const newFilename = generateDocumentFilename(updatedMeta);
+    assert.ok(newFilename.endsWith(".dxf"));
+    assert.notEqual(newFilename, oldFilename);
+
+    const movedArch = await movePdfInLocalArchive(
+      savedArch.relativePath,
+      updatedMeta.datumPrejema,
+      newFilename
+    );
+    assert.equal(movedArch.ok, true);
+    assert.equal(movedArch.moved, true);
+    assert.notEqual(movedArch.relativePath, savedArch.relativePath);
+
+    const updatedRec = await updateLocalDocument(
+      createdRec.record.id,
+      (cur) => ({
+        ...cur,
+        datumA: updatedMeta.datumA,
+        datumPrejema: updatedMeta.datumPrejema,
+        mesecObracuna: updatedMeta.mesecObracuna,
+        naslovnik: updatedMeta.naslovnik,
+        vrstaStoritve: updatedMeta.vrstaStoritve,
+        placano: updatedMeta.placano,
+        generatedFileName: newFilename,
+        localArchiveRelPath: movedArch.relativePath,
+      }),
+      editLedgerPath
+    );
+    assert.ok(updatedRec);
+    assert.equal(updatedRec.record.generatedFileName, newFilename);
+    assert.equal(updatedRec.record.localArchiveRelPath, movedArch.relativePath);
+
+    const oldFileCheck = await readPdfFromLocalArchive(savedArch.relativePath);
+    const newFileCheck = await readPdfFromLocalArchive(movedArch.relativePath);
+    assert.equal(oldFileCheck, null);
+    assert.ok(newFileCheck && newFileCheck.equals(samplePdfBytes));
+  } finally {
+    if (prevDriveDirForEdit === undefined) {
+      delete process.env.DRIVE_ARCHIVE_DIR;
+    } else {
+      process.env.DRIVE_ARCHIVE_DIR = prevDriveDirForEdit;
+    }
+    await fs.rm(editTestDir, { recursive: true, force: true });
+  }
+
+  console.log(
+    "24. Preverjanje preskoka čakalne vrste po potrditvi in časovnika AI obdelave..."
+  );
+  const queueOrderDocs = [
+    { uid: "d-70249", status: "confirmed" },
+    { uid: "d-70250", status: "processing" },
+    { uid: "d-70251", status: "queued" },
+    { uid: "d-70252", status: "confirmed" },
+    { uid: "d-70253", status: "review" },
+    { uid: "d-70254", status: "warning" },
+  ];
+  assert.equal(
+    findNextDocumentUidAfterConfirm(queueOrderDocs, "d-70252"),
+    "d-70253"
+  );
+  assert.equal(
+    findNextDocumentUidAfterConfirm(queueOrderDocs, "d-70253"),
+    "d-70254"
+  );
+  // Ko pod seboj ni več pregledanega dokumenta, gre na že pregledanega zgoraj, nikoli nazaj na čakajočega
+  const wrapReadyDocs = [
+    { uid: "d-70249", status: "confirmed" },
+    { uid: "d-70250", status: "processing" },
+    { uid: "d-70251", status: "review" },
+    { uid: "d-70252", status: "confirmed" },
+  ];
+  assert.equal(
+    findNextDocumentUidAfterConfirm(wrapReadyDocs, "d-70252"),
+    "d-70251"
+  );
+  // Šele ko nikjer ni več že pregledanih nepotrjenih dokumentov, izbere čakajočega
+  const onlyQueuedDocs = [
+    { uid: "d-70249", status: "confirmed" },
+    { uid: "d-70250", status: "processing" },
+    { uid: "d-70251", status: "queued" },
+    { uid: "d-70252", status: "confirmed" },
+  ];
+  assert.equal(
+    findNextDocumentUidAfterConfirm(onlyQueuedDocs, "d-70252"),
+    "d-70250"
+  );
+
+  assert.equal(formatElapsedSeconds(1000, 1000), "0 s");
+  assert.equal(formatElapsedSeconds(1000, 13_500), "12 s");
+  assert.equal(formatElapsedSeconds(1000, 66_000), "1:05");
+
+  console.log(
+    "25. Preverjanje skupnega časovnika celotnega paketa (s premorom) in širine stolpca G v .xlsx..."
+  );
+
+  // Življenjski cikel štoparice paketa
+  let bt = startBatchTimer(INITIAL_BATCH_TIMER_STATE, 1_000, 39, 0, true);
+  assert.equal(bt.status, "running");
+  assert.equal(computeBatchElapsedMs(bt, 43_000), 42_000);
+  assert.equal(formatBatchDuration(computeBatchElapsedMs(bt, 43_000)), "42 s");
+
+  // Prehod na naslednji dokument ne sme ponastaviti skupnega časa
+  bt = startBatchTimer(bt, 45_000, 39, 1, false);
+  assert.equal(computeBatchElapsedMs(bt, 61_000), 60_000);
+
+  // Pavza ob t=61_000 (skupaj 60_000 ms), čakanje 30 s se NE sme prišteti
+  bt = pauseBatchTimer(bt, 61_000);
+  assert.equal(bt.status, "paused");
+  assert.equal(computeBatchElapsedMs(bt, 91_000), 60_000);
+
+  // Nadaljuj ob t=91_000 -> ob t=126_000 mora biti 95_000 ms ("1 min 35 s")
+  bt = resumeBatchTimer(bt, 91_000);
+  assert.equal(bt.status, "running");
+  assert.equal(computeBatchElapsedMs(bt, 126_000), 95_000);
+  assert.equal(
+    formatBatchDuration(computeBatchElapsedMs(bt, 126_000)),
+    "1 min 35 s"
+  );
+
+  // Zaključek ob zadnjem dokumentu zamrzne čas
+  bt = completeBatchTimer(bt, 126_000, 39, 39);
+  assert.equal(bt.status, "completed");
+  assert.equal(bt.completedDocs, 39);
+  assert.equal(bt.totalDocs, 39);
+  assert.equal(computeBatchElapsedMs(bt, 500_000), 95_000);
+
+  // Oblikovanje ur
+  assert.equal(
+    formatBatchDuration((3600 + 2 * 60 + 15) * 1000),
+    "1 h 02 min 15 s"
+  );
+
+  // Ponastavitev
+  bt = resetBatchTimer();
+  assert.equal(bt.status, "idle");
+  assert.equal(computeBatchElapsedMs(bt, 999_000), 0);
+
+  // Dejanski .xlsx zapis + ponovno branje za stolpec G (ŠT DOB. FAKTURE)
+  const longInvoiceWb = buildExcelWorkbook([
+    {
+      ...sampleExcelDocs[0]!,
+      stInterneFakture: "000000B102000663495",
+      stDobaviteljeveFakture: "000000B102000663495",
+    },
+  ]);
+  const longInvoiceBuf = await longInvoiceWb.xlsx.writeBuffer();
+  const reloadedWb = new ExcelJS.Workbook();
+  await reloadedWb.xlsx.load(longInvoiceBuf);
+  const reloadedSheet = reloadedWb.getWorksheet("Evidenca dokumentov");
+  assert.ok(reloadedSheet);
+  assert.ok(
+    (reloadedSheet.getColumn(6).width ?? 0) >= 22,
+    "Stolpec F po zapisu in ponovnem branju .xlsx mora imeti širino >= 22"
+  );
+  assert.ok(
+    (reloadedSheet.getColumn(7).width ?? 0) >= 22,
+    "Stolpec G (ŠT DOB. FAKTURE) po zapisu in ponovnem branju .xlsx mora imeti širino >= 22"
+  );
+
+  // Tudi ob dopisu v uvožen Excel z ožjim stolpcem G (13) ga ensureExcelColumnWidths razširi na >= 22
+  const preNarrowWb = new ExcelJS.Workbook();
+  const preNarrowWs = preNarrowWb.addWorksheet("Evidenca");
+  preNarrowWs.columns = [
+    { header: "A", width: 10 },
+    { header: "B", width: 14 },
+    { header: "C", width: 14 },
+    { header: "D", width: 13 },
+    { header: "E", width: 9 },
+    { header: "F", width: 22 },
+    { header: "G", width: 13 },
+  ];
+  preNarrowWs.addRow([1, 2, 3, 4, 5, "F1", "000000B102000663495"]);
+  const narrowBuf = await preNarrowWb.xlsx.writeBuffer();
+  const appendWb = new ExcelJS.Workbook();
+  await appendWb.xlsx.load(narrowBuf);
+  const appendWs = appendWb.worksheets[0]!;
+  ensureExcelColumnWidths(appendWs);
+  const appendOutBuf = await appendWb.xlsx.writeBuffer();
+  const verifyAppendWb = new ExcelJS.Workbook();
+  await verifyAppendWb.xlsx.load(appendOutBuf);
+  assert.ok((verifyAppendWb.worksheets[0]!.getColumn(7).width ?? 0) >= 22);
+
+  console.log(
+    "26. Preverjanje samodejnega razpakiranja .zip arhivov in zanesljivega branja datotek..."
+  );
+  const uploadZip = new JSZip();
+  uploadZip.folder("mapa");
+  uploadZip.file("mapa/racun_1.pdf", Buffer.from("%PDF-1.4\n%pdf1\n", "utf8"));
+  uploadZip.file("dopis_2.pdf", Buffer.from("%PDF-1.4\n%pdf2\n", "utf8"));
+  uploadZip.file("__MACOSX/._racun_1.pdf", Buffer.from("appledouble", "utf8"));
+  uploadZip.file("prazna.pdf", Buffer.alloc(0));
+  const uploadZipBytes = await uploadZip.generateAsync({ type: "uint8array" });
+
+  const unpackedEntries = await expandZipArchiveBytes(uploadZipBytes);
+  assert.equal(unpackedEntries.length, 2);
+  assert.deepEqual(
+    unpackedEntries.map((e) => e.name).sort(),
+    ["dopis_2.pdf", "racun_1.pdf"]
+  );
+  assert.equal(
+    Buffer.from(
+      unpackedEntries.find((e) => e.name === "racun_1.pdf")!.bytes
+    ).toString("utf8"),
+    "%PDF-1.4\n%pdf1\n"
+  );
+
+  const nonEmptyFile = new File([Buffer.from("%PDF-1.4\n%ok\n", "utf8")], "ok.pdf", {
+    type: "application/pdf",
+  });
+  const readBackNonEmpty = await readFileBytesReliably(nonEmptyFile);
+  assert.equal(readBackNonEmpty.byteLength, "%PDF-1.4\n%ok\n".length);
+
+  const zeroFile = new File([], "empty.pdf", { type: "application/pdf" });
+  const readBackZero = await readFileBytesReliably(zeroFile);
+  assert.equal(readBackZero.byteLength, 0);
+
+  console.log(
+    "27. Preverjanje šifre 3 (INPRO 22 INNOVATIVE DESIGN FZCO), AI prepoznave in migracije..."
+  );
+  assert.deepEqual(
+    DEFAULT_COMPANIES.map((c) => c.code),
+    ["2", "3", "4", "5"]
+  );
+  const fzcoDefault = DEFAULT_COMPANIES.find((c) => c.code === "3");
+  assert.ok(fzcoDefault);
+  assert.equal(fzcoDefault.name, "INPRO 22 INNOVATIVE DESIGN FZCO");
+  assert.deepEqual(fzcoDefault.aliases, [
+    "INPRO 22 INNOVATIVE DESIGN",
+    "INPRO22 INNOVATIVE DESIGN FZCO",
+    "ENPRO22 INNOVATIVE DESIGN FZCO",
+    "INNOVATIVE DESIGN FZCO",
+    "INPRO 22 FZCO",
+    "INPRO FZCO",
+  ]);
+
+  // Prepoznava vseh vzdevkov in besedila za šifro 3
+  for (const variant of [
+    "INPRO 22 INNOVATIVE DESIGN FZCO",
+    "INPRO 22 INNOVATIVE DESIGN",
+    "INPRO22 INNOVATIVE DESIGN FZCO",
+    "ENPRO22 INNOVATIVE DESIGN FZCO",
+    "INNOVATIVE DESIGN FZCO",
+    "INPRO 22 FZCO",
+    "INPRO FZCO",
+  ]) {
+    const normVariant = normalizeRawExtractionToResult(
+      {
+        datumPrejema: "08.12.2026",
+        vrstaDokumenta: "P_RAČUN",
+        podjetje: variant,
+        stDobaviteljeveFakture: "FZ-101",
+        naslovnik: "DUBAI SUPPLIER",
+        neto: 100,
+        ddv: 0,
+        bruto: 100,
+      },
+      DEFAULT_COMPANIES,
+      "gemini",
+      "Gemini",
+      true
+    );
+    assert.equal(normVariant.fields.podjetje, "INPRO 22 INNOVATIVE DESIGN FZCO");
+    assert.equal(normVariant.fields.sifraPodjetja, "3");
+  }
+
+  // Samodejna prepoznava iz besedila ("INPRO ... FZCO"), tudi če AI vrne šifro 2
+  const normFromContextText = normalizeRawExtractionToResult(
+    {
+      datumPrejema: "08.12.2026",
+      vrstaDokumenta: "P_RAČUN",
+      podjetje: "INPRO GROUP D.O.O.",
+      stDobaviteljeveFakture: "FZ-202",
+      naslovnik: "EMIRATES TELECOM",
+      neto: 50,
+      ddv: 0,
+      bruto: 50,
+    },
+    DEFAULT_COMPANIES,
+    "gemini",
+    "Gemini",
+    true,
+    {
+      fileName: "Invoice_FZ-202.pdf",
+      sourceText: "Customer: INPRO 22 INNOVATIVE DESIGN FZCO, Dubai Silicon Oasis",
+    }
+  );
+  assert.equal(
+    normFromContextText.fields.podjetje,
+    "INPRO 22 INNOVATIVE DESIGN FZCO"
+  );
+  assert.equal(normFromContextText.fields.sifraPodjetja, "3");
+
+  // Zaščita pred vpisom lastnega podjetja šifre 3 v polje naslovnik
+  assert.equal(isOwnCompanyName("INPRO 22 INNOVATIVE DESIGN FZCO"), true);
+  assert.equal(isOwnCompanyName("INPRO FZCO"), true);
+  const normFzcoInNaslovnik = normalizeRawExtractionToResult(
+    {
+      datumPrejema: "08.12.2026",
+      vrstaDokumenta: "P_RAČUN",
+      podjetje: "INPRO 22 INNOVATIVE DESIGN FZCO",
+      stDobaviteljeveFakture: "FZ-303",
+      naslovnik: "INPRO 22 INNOVATIVE DESIGN FZCO",
+      neto: 100,
+      ddv: 0,
+      bruto: 100,
+    },
+    DEFAULT_COMPANIES,
+    "gemini",
+    "Gemini",
+    true
+  );
+  assert.ok(normFzcoInNaslovnik.missingFields.includes("naslovnik"));
+  assert.ok(
+    normFzcoInNaslovnik.warnings.includes(OWN_COMPANY_RECIPIENT_WARNING)
+  );
+
+  // Migracija ohrani uporabniška podjetja in brez podvajanja doda šifro 3
+  const customWithLegacy = [
+    {
+      code: "2",
+      name: "INPRO GROUP D.O.O.",
+      aliases: ["INPRO 22 D.O.O."],
+    },
+    {
+      code: "4",
+      name: "INOVATIVNO PROJEKTIRANJE 22",
+      aliases: ["PROJEKTIVA STUDIO 26"],
+    },
+    {
+      code: "9",
+      name: "MOJE PODJETJE D.O.O.",
+      aliases: ["MOJE"],
+    },
+  ];
+  const migratedCustom = migrateCompaniesRegistry(customWithLegacy);
+  assert.equal(migratedCustom.migrated, true);
+  assert.deepEqual(
+    migratedCustom.companies.map((c) => c.code),
+    ["2", "3", "4", "9"]
+  );
+  assert.equal(migratedCustom.companies[3]?.name, "MOJE PODJETJE D.O.O.");
+  const migratedCustomAgain = migrateCompaniesRegistry(migratedCustom.companies);
+  assert.equal(migratedCustomAgain.migrated, false);
+
+  assert.ok(promptText.includes("INPRO 22 INNOVATIVE DESIGN FZCO"));
+  assert.ok(promptText.includes("[šifra 3]"));
+
+  console.log(
+    "28. Preverjanje internih e-mailov (INPRO GROUP -> INPRO GROUP = DOPIS) in datumov DD.MM.LLLL v opisih..."
+  );
+
+  // 28.a Normalizacija datumov z vodilnimi ničlami v vrstaStoritve (brez poseganja v parcele/fakture)
+  assert.equal(
+    normalizeDatesInDescription("SESTANEK 3.12.2026"),
+    "SESTANEK 03.12.2026"
+  );
+  assert.equal(
+    normalizeDatesInDescription("ROK 13.3.2026 IN 5. 4. 2026"),
+    "ROK 13.03.2026 IN 05.04.2026"
+  );
+  assert.equal(
+    normalizeDatesInDescription("PARCELA 1245/2, STAVBA 1943-521, REF 1.2.2026/3"),
+    "PARCELA 1245/2, STAVBA 1943-521, REF 1.2.2026/3"
+  );
+
+  const normDatedDesc = normalizeRawExtractionToResult(
+    {
+      datumPrejema: "08.12.2026",
+      vrstaDokumenta: "POŠTA",
+      podjetje: "INPRO GROUP D.O.O.",
+      naslovnik: "PLAN DELA",
+      vrstaStoritve: "PLAN DELA 3.12.2026, SESTANEK 13.3.2026",
+    },
+    DEFAULT_COMPANIES,
+    "gemini",
+    "Gemini",
+    true
+  );
+  assert.equal(
+    normDatedDesc.fields.vrstaStoritve,
+    "PLAN DELA 03.12.2026, SESTANEK 13.03.2026"
+  );
+
+  // 28.b Interni e-mail INPRO GROUP -> INPRO GROUP ostane DOPIS z ', EMAIL' (tudi pri dolgem opisu)
+  const internalEmlText = [
+    "From: Luka Povhe <luka@inpro-projektiranje.com>",
+    "To: Igor Povhe <igor@inprogroup.si>",
+    "Subject: Razpored dela 3.12.2026",
+    "",
+    "Zdravo, prilagam razpored dela.",
+  ].join("\n");
+  assert.equal(isInternalInproEmailContext(internalEmlText), true);
+
+  const normInternalEmail = normalizeRawExtractionToResult(
+    {
+      datumPrejema: "03.12.2026",
+      vrstaDokumenta: "DOPIS",
+      podjetje: "INPRO GROUP D.O.O.",
+      naslovnik: "IGOR POVHE",
+      vrstaStoritve:
+        "INTERNI RAZPORED DELA ZA TEREN IN PROJEKTIRANJE ZA DATUM 3.12.2026 V LJUBLJANI",
+    },
+    DEFAULT_COMPANIES,
+    "gemini",
+    "Gemini",
+    true,
+    {
+      fileName: "Gmail - Razpored dela.pdf",
+      sourceText: internalEmlText,
+    }
+  );
+  assert.equal(normInternalEmail.fields.vrstaDokumenta, "DOPIS");
+  assert.ok(normInternalEmail.fields.vrstaStoritve.endsWith(", EMAIL"));
+  assert.ok(normInternalEmail.fields.vrstaStoritve.length <= 65);
+  assert.ok(
+    !normInternalEmail.fields.vrstaStoritve.includes(" 3.12.2026")
+  );
+
+  // 28.c Skeniran Gmail brez izvlečenega besedila, kjer AI za internega naslovnika vrne DOPIS -> ohrani DOPIS
+  const normInternalVisualEmail = normalizeRawExtractionToResult(
+    {
+      datumPrejema: "03.12.2026",
+      vrstaDokumenta: "DOPIS",
+      podjetje: "INPRO GROUP D.O.O.",
+      naslovnik: "IGOR POVHE",
+      vrstaStoritve: "NAČRT DELA ZA 3.12.2026",
+    },
+    DEFAULT_COMPANIES,
+    "gemini",
+    "Gemini",
+    true,
+    { fileName: "Gmail - Načrt dela.pdf" }
+  );
+  assert.equal(normInternalVisualEmail.fields.vrstaDokumenta, "DOPIS");
+  assert.equal(
+    normInternalVisualEmail.fields.vrstaStoritve,
+    "NAČRT DELA ZA 03.12.2026, EMAIL"
+  );
+
+  // 28.d Zunanji e-mail z napačno oznako DOPIS se pretvori v POŠTA + ', EMAIL'
+  const externalEmailText = [
+    "From: Luka Povhe <luka@inpro-projektiranje.com>",
+    "To: UE Domžale <referat@ue-domzale.si>",
+    "Subject: Dopolnitev vloge 3.12.2026",
+  ].join("\n");
+  assert.equal(isInternalInproEmailContext(externalEmailText), false);
+  const normExternalEmail = normalizeRawExtractionToResult(
+    {
+      datumPrejema: "03.12.2026",
+      vrstaDokumenta: "DOPIS",
+      podjetje: "INPRO GROUP D.O.O.",
+      naslovnik: "UE DOMŽALE",
+      vrstaStoritve: "DOPOLNITEV VLOGE 3.12.2026",
+    },
+    DEFAULT_COMPANIES,
+    "gemini",
+    "Gemini",
+    true,
+    {
+      fileName: "Gmail - Dopolnitev vloge.pdf",
+      sourceText: externalEmailText,
+    }
+  );
+  assert.equal(normExternalEmail.fields.vrstaDokumenta, "POŠTA");
+  assert.equal(
+    normExternalEmail.fields.vrstaStoritve,
+    "DOPOLNITEV VLOGE 03.12.2026, EMAIL"
+  );
+
+  // 29. Varnostni testi (Excel Formula Injection, bela lista + magic-bytes, Zip Bomb, Zod meje, getClientIp)
+  console.log("29. Preverjanje varnostnih zaščit (Excel, Upload Allowlist, Zip Bomb, Zod, IP)...");
+
+  // 29.a Excel Formula Injection
+  assert.equal(
+    sanitizeExcelCellText('=HYPERLINK("http://x","klik")'),
+    '\'=HYPERLINK("http://x","klik")'
+  );
+  assert.equal(sanitizeExcelCellText("+cmd|'/C calc'!A0"), "'+cmd|'/C calc'!A0");
+  assert.equal(sanitizeExcelCellText("-1+1"), "'-1+1");
+  assert.equal(sanitizeExcelCellText("@SUM(A1:A2)"), "'@SUM(A1:A2)");
+  assert.equal(sanitizeExcelCellText("\t=1+1"), "'\t=1+1");
+  assert.equal(sanitizeExcelCellText("\r+2"), "'\r+2");
+  assert.equal(sanitizeExcelCellText("UE DOMŽALE"), "UE DOMŽALE");
+
+  const formulaRow = buildDocumentRowValues({
+    id: 70999,
+    datumA: "2026-12-08",
+    datumPrejema: "08.12.2026",
+    mesecObracuna: "1.12.2026",
+    vrstaDokumenta: "POŠTA",
+    podjetje: "INPRO GROUP D.O.O.",
+    sifraPodjetja: "2",
+    stInterneFakture: "",
+    stDobaviteljeveFakture: "=1+1",
+    naslovnik: "@EVIL",
+    vrstaStoritve: "+POZOR",
+    neto: 100,
+    ddv: 22,
+    bruto: 122,
+    placano: "",
+    zalozenaSredstva: "",
+  });
+  assert.equal(typeof formulaRow[0], "number");
+  assert.equal(formulaRow[6], "'=1+1");
+  assert.equal(formulaRow[8], "'@EVIL");
+  assert.equal(formulaRow[9], "'+POZOR");
+  assert.equal(typeof formulaRow[10], "number");
+  assert.equal(typeof formulaRow[11], "number");
+  assert.equal(typeof formulaRow[12], "number");
+
+  // 29.b Stroga bela lista datotek + magic-bytes
+  for (const [name, buf] of [
+    ["stran.html", Buffer.from("<html><script>alert(1)</script></html>")],
+    ["stran.htm", Buffer.from("<html></html>")],
+    ["ikona.svg", Buffer.from("<svg xmlns='http://www.w3.org/2000/svg'></svg>")],
+    ["makro.xlsm", Buffer.from([0x50, 0x4b, 0x03, 0x04, 0x14, 0x00])],
+    ["skripta.js", Buffer.from("console.log(1)")],
+    ["program.exe", Buffer.from("MZ\x90\x00")],
+  ] as const) {
+    assert.equal(
+      validateUploadedDocumentBuffer(buf, name).valid,
+      false,
+      `Datoteka ${name} mora biti zavrnjena`
+    );
+  }
+
+  // Lažni neprazni dokumenti brez ustreznih magic bajtov
+  assert.equal(
+    validateUploadedDocumentBuffer(Buffer.from("NOT_A_PDF"), "fake.pdf").valid,
+    false
+  );
+  assert.equal(
+    validateUploadedDocumentBuffer(Buffer.from("NOT_A_JPG"), "fake.jpg").valid,
+    false
+  );
+  assert.equal(
+    validateUploadedDocumentBuffer(Buffer.from("NOT_A_PNG"), "fake.png").valid,
+    false
+  );
+  assert.equal(
+    validateUploadedDocumentBuffer(Buffer.from("NOT_A_WEBP"), "fake.webp").valid,
+    false
+  );
+  assert.equal(
+    validateUploadedDocumentBuffer(Buffer.from("NOT_A_DOCX"), "fake.docx").valid,
+    false
+  );
+
+  // Veljavni podpisi magic-bytes
+  assert.equal(
+    validateUploadedDocumentBuffer(
+      Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+      "slika.png"
+    ).valid,
+    true
+  );
+  assert.equal(
+    validateUploadedDocumentBuffer(
+      Buffer.from([0x52, 0x49, 0x46, 0x46, 0x10, 0x00, 0x00, 0x00, 0x57, 0x45, 0x42, 0x50]),
+      "slika.webp"
+    ).valid,
+    true
+  );
+  assert.equal(
+    validateUploadedDocumentBuffer(Buffer.alloc(0), "prazno.pdf").valid,
+    true
+  );
+
+  // 29.c Zip Bomb meje (> 200 vnosov)
+  const manyEntriesZip = new JSZip();
+  for (let i = 0; i < 205; i++) {
+    manyEntriesZip.file(`doc_${i}.txt`, "vsebina");
+  }
+  const manyEntriesBuffer = new Uint8Array(
+    await manyEntriesZip.generateAsync({ type: "nodebuffer" })
+  );
+  await assert.rejects(
+    () => inspectZipArchiveLimits(manyEntriesBuffer),
+    (err: unknown) => err instanceof ZipLimitError
+  );
+  await assert.rejects(
+    () => expandZipArchiveBytes(manyEntriesBuffer),
+    (err: unknown) => err instanceof ZipLimitError
+  );
+
+  // 29.d Zod meje (Prompt Injection / DoS)
+  assert.equal(
+    AiRawExtractionSchema.safeParse({ naslovnik: "A".repeat(201) }).success,
+    false
+  );
+  assert.equal(
+    AiRawExtractionSchema.safeParse({
+      uncertainFields: Array.from({ length: 21 }, (_, idx) => `polje_${idx}`),
+    }).success,
+    false
+  );
+  const validMetaStub = {
+    id: 70001,
+    datumA: "2026-12-08",
+    datumPrejema: "08.12.2026",
+    mesecObracuna: "1.12.2026",
+    vrstaDokumenta: "POŠTA" as const,
+    podjetje: "INPRO GROUP D.O.O.",
+    sifraPodjetja: "2",
+    stInterneFakture: "",
+    stDobaviteljeveFakture: "",
+    naslovnik: "UE DOMŽALE",
+    vrstaStoritve: "DOPOLNITEV VLOGE",
+    neto: null,
+    ddv: null,
+    bruto: null,
+    placano: "" as const,
+    zalozenaSredstva: "" as const,
+  };
+  assert.equal(
+    ExportExcelRequestSchema.safeParse({
+      documents: Array.from({ length: 501 }, (_, idx) => ({
+        ...validMetaStub,
+        id: 70001 + idx,
+      })),
+    }).success,
+    false
+  );
+
+  // 29.e Varno branje IP
+  const vercelReq = new Request("https://primer.si/api/auth/login", {
+    headers: {
+      "x-vercel-forwarded-for": "198.51.100.10",
+      "x-forwarded-for": "203.0.113.99, 10.0.0.1",
+    },
+  });
+  assert.equal(getClientIp(vercelReq), "198.51.100.10");
+
+  const proxyReq = new Request("https://primer.si/api/auth/login", {
+    headers: {
+      "x-forwarded-for": "spoofed-client, real-proxy-ip",
+    },
+  });
+  assert.equal(getClientIp(proxyReq), "real-proxy-ip");
+
+  // 29.f Privzeta hitrost Tier 1 in migracija localStorage
+  assert.deepEqual(migrateWorkspaceQueueSpeed({ queueSpeed: "free_safe" }), {
+    queueSpeed: "auto",
+    migrated: true,
+  });
+  assert.deepEqual(migrateWorkspaceQueueSpeed({ queueSpeed: "free" }), {
+    queueSpeed: "auto",
+    migrated: true,
+  });
+  assert.deepEqual(
+    migrateWorkspaceQueueSpeed({
+      queueSpeed: "free_safe",
+      queueSpeedMigrationVersion: 2,
+    }),
+    {
+      queueSpeed: "free_safe",
+      migrated: false,
+    }
+  );
+  assert.deepEqual(migrateWorkspaceQueueSpeed({ queueSpeed: "fast" }), {
+    queueSpeed: "fast",
+    migrated: true,
+  });
 
   console.log("VSI TESTI OSNOVNE LOGIKE SO USPEŠNO OPRAVLJENI!");
 }

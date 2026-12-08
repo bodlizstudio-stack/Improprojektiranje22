@@ -10,6 +10,7 @@ import {
   FileDown,
   FileSpreadsheet,
   Loader2,
+  Pencil,
   Search,
   ShieldCheck,
   Trash2,
@@ -19,6 +20,7 @@ import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useEffect, useMemo, useState } from "react";
 import { FilenameRuleBar } from "@/components/dashboard/filename-rule-bar";
+import { EditDocumentModal } from "@/components/evidenca/edit-document-modal";
 import { ExcelLinkBar } from "@/components/excel-link-bar";
 import {
   useDocumentStore,
@@ -92,6 +94,10 @@ export function LedgerView() {
     nextId: number;
     backupFileName: string;
   } | null>(null);
+  const [editingDoc, setEditingDoc] = useState<WorkspaceDocument | null>(null);
+  const [editSuccessBanner, setEditSuccessBanner] = useState<string | null>(
+    null
+  );
 
   useEffect(() => {
     setPage(1);
@@ -488,6 +494,26 @@ export function LedgerView() {
         </div>
       </div>
 
+      {editSuccessBanner && (
+        <div
+          role="status"
+          className="flex items-center justify-between gap-3 rounded-lg border border-emerald-200 bg-emerald-50 px-4 py-2.5 text-xs font-medium text-emerald-800 dark:border-emerald-900/60 dark:bg-emerald-950/40 dark:text-emerald-200"
+        >
+          <div className="flex items-center gap-2">
+            <CheckCircle2 className="h-4 w-4 shrink-0" />
+            <span>{editSuccessBanner}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setEditSuccessBanner(null)}
+            aria-label="Zapri obvestilo"
+            className="rounded p-1 hover:bg-emerald-100 dark:hover:bg-emerald-900/40"
+          >
+            <X className="h-3.5 w-3.5" />
+          </button>
+        </div>
+      )}
+
       {clearBanner && (
         <div className="flex items-center justify-between gap-3 rounded-lg border border-emerald-200 bg-emerald-50 px-4 py-2.5 text-xs font-medium text-emerald-800 dark:border-emerald-900/60 dark:bg-emerald-950/40 dark:text-emerald-200">
           <div className="flex items-center gap-2">
@@ -773,9 +799,8 @@ export function LedgerView() {
                             doc.dbId && (
                               <a
                                 href={`/api/documents/${encodeURIComponent(doc.dbId)}/pdf`}
-                                target="_blank"
-                                rel="noopener noreferrer"
-                                title="Prenesi arhiviran PDF iz lokalnega arhiva"
+                                download={generatedName}
+                                title="Prenesi arhiviran dokument iz lokalnega arhiva"
                                 className="rounded p-1 text-slate-500 hover:bg-slate-100 hover:text-[#0F766E] dark:text-zinc-400 dark:hover:bg-zinc-800 dark:hover:text-[#2DD4BF]"
                               >
                                 <FileDown className="h-3.5 w-3.5" />
@@ -785,10 +810,21 @@ export function LedgerView() {
                           <button
                             type="button"
                             onClick={() => {
+                              setEditSuccessBanner(null);
+                              setEditingDoc(doc);
+                            }}
+                            title="Uredi dokument"
+                            className="inline-flex items-center gap-1 rounded p-1 text-slate-500 hover:bg-slate-100 hover:text-[#0F766E] dark:text-zinc-400 dark:hover:bg-zinc-800 dark:hover:text-[#2DD4BF]"
+                          >
+                            <Pencil className="h-3.5 w-3.5" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
                               selectDocument(doc.uid);
                               router.push("/dashboard");
                             }}
-                            title="Uredi na delovni mizi"
+                            title="Odpri na delovni mizi"
                             className="rounded p-1 text-slate-500 hover:bg-slate-100 hover:text-[#0F766E] dark:text-zinc-400 dark:hover:bg-zinc-800 dark:hover:text-[#2DD4BF]"
                           >
                             <ArrowUpRight className="h-3.5 w-3.5" />
@@ -951,6 +987,16 @@ export function LedgerView() {
           </div>
         </div>
       )}
+      <EditDocumentModal
+        doc={editingDoc}
+        onClose={() => setEditingDoc(null)}
+        onSaved={(docId) => {
+          setEditingDoc(null);
+          setEditSuccessBanner(
+            `Spremembe za dokument #${docId} so shranjene.`
+          );
+        }}
+      />
     </div>
   );
 }

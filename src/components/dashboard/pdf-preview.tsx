@@ -4,7 +4,6 @@ import {
   ChevronLeft,
   ChevronRight,
   Download,
-  ExternalLink,
   FileCode2,
   FileSearch,
   FileText,
@@ -248,12 +247,11 @@ export function PdfPreview() {
           {selectedDocument.previewUrl && (
             <a
               href={selectedDocument.previewUrl}
-              target="_blank"
-              rel="noopener noreferrer"
-              title="Odpri datoteko v novem zavihku"
+              download={selectedDocument.originalFileName}
+              title="Prenesi izvirno datoteko"
               className="rounded p-1 text-slate-500 hover:bg-white hover:text-[#0F172A] dark:text-zinc-400 dark:hover:bg-zinc-800 dark:hover:text-zinc-100"
             >
-              <ExternalLink className="h-3.5 w-3.5" />
+              <Download className="h-3.5 w-3.5" />
             </a>
           )}
         </div>
@@ -392,23 +390,27 @@ export function PdfPreview() {
             </a>
           </div>
         ) : renderError ? (
-          <object
-            data={selectedDocument.previewUrl}
-            type="application/pdf"
-            className="h-full min-h-[540px] w-full rounded-lg border border-slate-200/80 bg-white dark:border-slate-800"
-          >
-            <div className="flex h-full flex-col items-center justify-center p-6 text-center text-xs text-slate-500">
-              <p>Vgrajeni predogled PDF-ja ni na voljo v tem brskalniku.</p>
+          <div className="flex h-full min-h-[420px] flex-col items-center justify-center rounded-lg border border-slate-200/80 bg-white/95 p-6 text-center dark:border-slate-800 dark:bg-[#111113]">
+            <div className="mb-3 flex h-12 w-12 items-center justify-center rounded-xl bg-amber-50 text-amber-600 dark:bg-amber-950/50 dark:text-amber-400">
+              <FileText className="h-6 w-6" />
+            </div>
+            <p className="text-sm font-semibold text-[#0F172A] dark:text-[#FAFAFA]">
+              Predogled PDF dokumenta ni na voljo
+            </p>
+            <p className="mt-1 max-w-sm text-xs text-slate-500 dark:text-zinc-400">
+              Datoteke ni bilo mogoče izrisati v vgrajenem pregledovalniku PDF.js. Prenesite izvirno datoteko za ogled v varnem lokalnem pregledovalniku.
+            </p>
+            {selectedDocument.previewUrl && (
               <a
                 href={selectedDocument.previewUrl}
-                target="_blank"
-                rel="noopener noreferrer"
-                className="mt-2 font-semibold text-[#0F766E] underline"
+                download={selectedDocument.originalFileName}
+                className="mt-4 inline-flex items-center gap-1.5 rounded-lg border border-slate-200/80 bg-[#F8FAFC] px-3 py-1.5 text-xs font-medium text-[#0F172A] transition-colors hover:bg-slate-100 dark:border-slate-800 dark:bg-[#09090B] dark:text-zinc-200 dark:hover:bg-zinc-900"
               >
-                Odpri PDF v novem zavihku
+                <Download className="h-3.5 w-3.5" />
+                <span>Prenesi PDF datoteko</span>
               </a>
-            </div>
-          </object>
+            )}
+          </div>
         ) : (
           <div className="flex min-h-full items-start justify-center">
             <canvas

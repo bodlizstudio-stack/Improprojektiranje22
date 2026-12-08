@@ -17,7 +17,7 @@ import {
   getMimeTypeForFileName,
   validateUploadedDocumentBuffer,
 } from "@/lib/security/pdf-validator";
-import { getMaxUploadMb, isBrowserOnlyStorage } from "@/lib/runtime-mode";
+import { getMaxUploadMb } from "@/lib/runtime-mode";
 import { checkRateLimit, getClientIp } from "@/lib/security/rate-limit";
 import {
   SESSION_COOKIE_NAME,
@@ -107,19 +107,27 @@ export async function POST(request: NextRequest) {
   const defaultCompany =
     companies.find((c) => c.code === "2") ?? companies[0];
 
+  const maxMb = getMaxUploadMb();
+  const maxBytes = maxMb * 1024 * 1024;
+  if (fileEntry.size > maxBytes) {
+    return NextResponse.json(
+      {
+        error: `Datoteka presega omejitev ${maxMb} MB na posamezno datoteko za AI branje.`,
+      },
+      { status: 413 }
+    );
+  }
+
   const arrayBuffer = await fileEntry.arrayBuffer();
   const buffer = Buffer.from(arrayBuffer);
 
-  if (isBrowserOnlyStorage()) {
-    const maxMb = getMaxUploadMb();
-    if (buffer.byteLength > maxMb * 1024 * 1024) {
-      return NextResponse.json(
-        {
-          error: `Datoteka presega spletno omejitev ${maxMb} MB na posamezno datoteko za AI branje.`,
-        },
-        { status: 413 }
-      );
-    }
+  if (buffer.byteLength > maxBytes) {
+    return NextResponse.json(
+      {
+        error: `Datoteka presega omejitev ${maxMb} MB na posamezno datoteko za AI branje.`,
+      },
+      { status: 413 }
+    );
   }
 
   const validation = validateUploadedDocumentBuffer(buffer, fileEntry.name);
@@ -322,13 +330,21 @@ export async function POST(request: NextRequest) {
         }
       );
     }
-    const reason =
-      err instanceof Error && err.message
-        ? err.message
-        : "Nepričakovana napaka pri analizi dokumenta.";
-    const isTimeout = /timeout|časovna omejitev/i.test(reason);
+    const rawMessage = err instanceof Error ? err.message : "";
+    const isTimeout = /timeout|časovna omejitev/i.test(rawMessage);
+    const isKnownGeminiError =
+      /Gemini API|OpenAI API|API ključ|ni nastavljen|preobremenjena|omejitev API/i.test(
+        rawMessage
+      );
     return NextResponse.json(
-      { error: reason, retryable: true },
+      {
+        error: isTimeout
+          ? "Časovna omejitev zahteve (timeout)."
+          : isKnownGeminiError
+          ? rawMessage
+          : "Nepričakovana napaka pri analizi dokumenta.",
+        retryable: true,
+      },
       { status: isTimeout ? 504 : 500 }
     );
   }

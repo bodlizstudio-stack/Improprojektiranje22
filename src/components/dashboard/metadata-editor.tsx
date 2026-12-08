@@ -9,18 +9,28 @@ import {
   FileCheck2,
   Hourglass,
   Loader2,
+  Pencil,
   PenTool,
   RefreshCw,
+  X,
 } from "lucide-react";
 import { useEffect, useState } from "react";
 import { FilenameRuleModal } from "@/components/filename-rule-modal";
-import { useDocumentStore } from "@/context/document-store";
+import {
+  formatElapsedSeconds,
+  useDocumentStore,
+} from "@/context/document-store";
 import { HANDWRITING_PRECISION_MODEL } from "@/lib/ai/types";
 import {
   checkInvoiceMath,
   computeDatumA,
+  computeMesecObracuna,
+  findSuspiciousYearInDescription,
+  formatSuspiciousYearWarning,
+  GENERIC_HANDWRITING_DESCRIPTION_WARNING,
   generateDocumentFilename,
   getActiveFilenameOptions,
+  isGenericHandwritingDescription,
   isInvoiceType,
   isOwnCompanyName,
   isValidSlovenianDate,
@@ -53,20 +63,48 @@ export function MetadataEditor() {
     storageMode,
     updateDocumentMetadata,
     confirmDocument,
+    saveConfirmedDocumentChanges,
     reanalyzeDocument,
   } = useDocumentStore();
 
   const [submitError, setSubmitError] = useState<string | null>(null);
   const [confirmFlash, setConfirmFlash] = useState(false);
   const [ruleModalOpen, setRuleModalOpen] = useState(false);
+  const [isEditingConfirmed, setIsEditingConfirmed] = useState(false);
+  const [confirmedDraft, setConfirmedDraft] = useState<DocumentMetadata | null>(
+    null
+  );
+  const [savingConfirmed, setSavingConfirmed] = useState(false);
+  const [saveSuccessMessage, setSaveSuccessMessage] = useState<string | null>(
+    null
+  );
+  const [nowMs, setNowMs] = useState(() => Date.now());
+
+  const isSelectedProcessing = selectedDocument?.status === "processing";
+  useEffect(() => {
+    if (!isSelectedProcessing) return;
+    setNowMs(Date.now());
+    const id = setInterval(() => {
+      setNowMs(Date.now());
+    }, 1000);
+    return () => clearInterval(id);
+  }, [isSelectedProcessing]);
 
   useEffect(() => {
     setSubmitError(null);
     setConfirmFlash(false);
+    setIsEditingConfirmed(false);
+    setConfirmedDraft(null);
+    setSavingConfirmed(false);
+    setSaveSuccessMessage(null);
   }, [selectedDocument?.uid]);
 
   useEffect(() => {
     setSubmitError(null);
+    if (selectedDocument?.status !== "confirmed") {
+      setIsEditingConfirmed(false);
+      setConfirmedDraft(null);
+    }
   }, [selectedDocument?.status]);
 
   if (!selectedDocument) {
@@ -83,11 +121,23 @@ export function MetadataEditor() {
     );
   }
 
-  const meta = selectedDocument.metadata;
+  const isConfirmed = selectedDocument.status === "confirmed";
+  const isConfirmedEditing =
+    isConfirmed && isEditingConfirmed && confirmedDraft !== null;
+  const isConfirmedLocked = isConfirmed && !isConfirmedEditing;
+  const meta = isConfirmedEditing ? confirmedDraft : selectedDocument.metadata;
   const isInvoice = isInvoiceType(meta.vrstaDokumenta);
   const mathCheck = checkInvoiceMath(meta.neto, meta.ddv, meta.bruto);
   const dateValid = isValidSlovenianDate(meta.datumPrejema);
   const naslovnikIsOwnCompany = isOwnCompanyName(meta.naslovnik, companies);
+  const suspiciousYear = findSuspiciousYearInDescription(
+    meta.vrstaStoritve,
+    meta.datumPrejema
+  );
+  const genericHandwritingDesc = isGenericHandwritingDescription(
+    meta.vrstaDokumenta,
+    meta.vrstaStoritve
+  );
   const activeFilenameOptions = getActiveFilenameOptions(filenameRule);
   const liveFilename = generateDocumentFilename(meta, activeFilenameOptions);
 
@@ -97,6 +147,12 @@ export function MetadataEditor() {
     if (field === "fileExtension") return false;
     if (field === "datumPrejema" && !dateValid) return true;
     if (field === "naslovnik" && naslovnikIsOwnCompany) return true;
+    if (
+      field === "vrstaStoritve" &&
+      (suspiciousYear !== null || genericHandwritingDesc)
+    ) {
+      return true;
+    }
     if (
       (field === "neto" || field === "ddv" || field === "bruto") &&
       !mathCheck.valid
@@ -112,7 +168,9 @@ export function MetadataEditor() {
 
   const inputClass = (field: keyof DocumentMetadata, extra = "") =>
     `mt-1 w-full rounded-md border px-2.5 py-1.5 text-xs transition-colors focus:outline-none ${
-      isFieldUncertain(field)
+      isConfirmedLocked
+        ? "cursor-not-allowed border-slate-200/80 bg-slate-100/70 text-slate-600 dark:border-slate-800 dark:bg-zinc-900/70 dark:text-zinc-400"
+        : isFieldUncertain(field)
         ? "border-amber-400 bg-amber-50/70 text-[#0F172A] ring-1 ring-amber-400/25 focus:border-amber-500 dark:border-amber-500/80 dark:bg-amber-950/30 dark:text-[#FAFAFA] dark:ring-amber-500/20"
         : "border-slate-200/80 bg-[#F8FAFC] text-[#0F172A] focus:border-[#0F766E] focus:bg-white dark:border-slate-800 dark:bg-[#09090B] dark:text-[#FAFAFA] dark:focus:border-[#14B8A6]"
     } ${extra}`;
@@ -142,6 +200,76 @@ export function MetadataEditor() {
       )}
     </label>
   );
+
+  const applyFieldPatch = (patch: Partial<DocumentMetadata>) => {
+    if (isConfirmedLocked) return;
+    if (isConfirmedEditing) {
+      setConfirmedDraft((prev) => {
+        if (!prev) return prev;
+        const next: DocumentMetadata = { ...prev, ...patch };
+        if (patch.datumPrejema !== undefined) {
+          next.datumA = computeDatumA(patch.datumPrejema);
+          next.mesecObracuna = computeMesecObracuna(patch.datumPrejema);
+        }
+        if (patch.podjetje !== undefined) {
+          const matched = companies.find((c) => c.name === patch.podjetje);
+          if (matched) {
+            next.sifraPodjetja = matched.code;
+          }
+        }
+        if (next.vrstaDokumenta === "POŠTA" || next.vrstaDokumenta === "DOPIS") {
+          next.stInterneFakture = "";
+          next.stDobaviteljeveFakture = "";
+        } else if (
+          next.vrstaDokumenta === "P_RAČUN" &&
+          (patch.stDobaviteljeveFakture !== undefined ||
+            patch.vrstaDokumenta === "P_RAČUN") &&
+          (!prev.stInterneFakture.trim() ||
+            prev.stInterneFakture === prev.stDobaviteljeveFakture)
+        ) {
+          next.stInterneFakture = next.stDobaviteljeveFakture;
+        }
+        return next;
+      });
+      return;
+    }
+    updateDocumentMetadata(selectedDocument.uid, patch);
+  };
+
+  const handleStartEditingConfirmed = () => {
+    setSubmitError(null);
+    setSaveSuccessMessage(null);
+    setConfirmedDraft({ ...selectedDocument.metadata });
+    setIsEditingConfirmed(true);
+  };
+
+  const handleCancelEditingConfirmed = () => {
+    setSubmitError(null);
+    setIsEditingConfirmed(false);
+    setConfirmedDraft(null);
+  };
+
+  const handleSaveConfirmedChanges = async () => {
+    if (!confirmedDraft || savingConfirmed) return;
+    setSubmitError(null);
+    setSavingConfirmed(true);
+    try {
+      const res = await saveConfirmedDocumentChanges(
+        selectedDocument.uid,
+        confirmedDraft
+      );
+      if (!res.ok) {
+        setSubmitError(res.error ?? "Shranjevanje sprememb ni uspelo.");
+        return;
+      }
+      const savedId = confirmedDraft.id;
+      setIsEditingConfirmed(false);
+      setConfirmedDraft(null);
+      setSaveSuccessMessage(`Spremembe za dokument #${savedId} so shranjene.`);
+    } finally {
+      setSavingConfirmed(false);
+    }
+  };
 
   const handleConfirm = () => {
     setSubmitError(null);
@@ -206,8 +334,9 @@ export function MetadataEditor() {
   };
 
   const handleFixBruto = () => {
+    if (isConfirmedLocked) return;
     if (meta.neto !== null && meta.ddv !== null) {
-      updateDocumentMetadata(selectedDocument.uid, {
+      applyFieldPatch({
         bruto: Math.round((meta.neto + meta.ddv) * 100) / 100,
       });
     }
@@ -254,9 +383,21 @@ export function MetadataEditor() {
     : selectedDocument.status === "error" && selectedDocument.error
     ? selectedDocument.warnings.filter((w) => w !== selectedDocument.error)
     : selectedDocument.warnings;
-  const visibleWarnings = naslovnikIsOwnCompany
-    ? baseVisibleWarnings.filter((w) => w !== OWN_COMPANY_RECIPIENT_WARNING)
-    : baseVisibleWarnings;
+  const visibleWarnings = baseVisibleWarnings.filter((w) => {
+    if (naslovnikIsOwnCompany && w === OWN_COMPANY_RECIPIENT_WARNING) {
+      return false;
+    }
+    if (
+      suspiciousYear !== null &&
+      w === formatSuspiciousYearWarning(suspiciousYear)
+    ) {
+      return false;
+    }
+    if (genericHandwritingDesc && w === GENERIC_HANDWRITING_DESCRIPTION_WARNING) {
+      return false;
+    }
+    return true;
+  });
 
   return (
     <div className="flex h-full flex-col overflow-hidden rounded-xl border border-slate-200/80 bg-white dark:border-slate-800 dark:bg-[#111113]">
@@ -273,7 +414,7 @@ export function MetadataEditor() {
         </div>
 
         <div className="flex shrink-0 items-center gap-1.5">
-          {showReanalyze && (
+          {!isConfirmedLocked && showReanalyze && (
             <button
               type="button"
               disabled={isBusy}
@@ -289,7 +430,7 @@ export function MetadataEditor() {
               <span>Ponovi AI</span>
             </button>
           )}
-          {canReanalyzeHandwriting && (
+          {!isConfirmedLocked && canReanalyzeHandwriting && (
             <button
               type="button"
               disabled={isBusy}
@@ -316,10 +457,23 @@ export function MetadataEditor() {
             </span>
           )}
           {selectedDocument.status === "confirmed" && (
-            <span className="inline-flex items-center gap-1 rounded-full bg-emerald-50 px-2 py-0.5 text-[10px] font-semibold text-emerald-700 dark:bg-emerald-950/40 dark:text-emerald-300">
-              <CheckCircle2 className="h-3 w-3" />
-              Potrjeno
-            </span>
+            <>
+              <span className="inline-flex items-center gap-1 rounded-full bg-emerald-50 px-2 py-0.5 text-[10px] font-semibold text-emerald-700 dark:bg-emerald-950/40 dark:text-emerald-300">
+                <CheckCircle2 className="h-3 w-3" />
+                {isConfirmedEditing ? "Urejanje" : "Potrjeno"}
+              </span>
+              {isConfirmedLocked && (
+                <button
+                  type="button"
+                  onClick={handleStartEditingConfirmed}
+                  title="Odkleni in uredi potrjen dokument"
+                  className="inline-flex items-center gap-1 rounded-md border border-[#0F766E]/40 bg-[#0F766E]/10 px-2 py-1 text-[11px] font-semibold text-[#0F766E] transition-colors hover:bg-[#0F766E]/15 dark:border-[#14B8A6]/40 dark:bg-[#14B8A6]/15 dark:text-[#2DD4BF] dark:hover:bg-[#14B8A6]/25"
+                >
+                  <Pencil className="h-3 w-3" />
+                  <span>Uredi dokument</span>
+                </button>
+              )}
+            </>
           )}
         </div>
       </div>
@@ -365,9 +519,17 @@ export function MetadataEditor() {
         )}
 
         {selectedDocument.status === "processing" && (
-          <div className="flex items-center gap-2 rounded-lg border border-sky-200/80 bg-sky-50/70 px-3 py-1.5 text-[11px] font-medium text-sky-800 dark:border-sky-900/60 dark:bg-sky-950/35 dark:text-sky-200">
-            <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin" />
-            <span>AI analiza v teku...</span>
+          <div className="flex items-center justify-between gap-2 rounded-lg border border-sky-200/80 bg-sky-50/70 px-3 py-1.5 text-[11px] font-medium text-sky-800 dark:border-sky-900/60 dark:bg-sky-950/35 dark:text-sky-200">
+            <div className="flex items-center gap-2">
+              <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin" />
+              <span>AI analiza v teku...</span>
+            </div>
+            <span className="font-mono text-[11px] font-semibold tabular-nums">
+              {formatElapsedSeconds(
+                selectedDocument.processingStartedAt ?? nowMs,
+                nowMs
+              )}
+            </span>
           </div>
         )}
 
@@ -386,21 +548,23 @@ export function MetadataEditor() {
                 )}
               </div>
             </div>
-            <div className="flex items-center justify-end">
-              <button
-                type="button"
-                disabled={isBusy}
-                onClick={() =>
-                  reanalyzeDocument(selectedDocument.uid, {
-                    modelOverride: HANDWRITING_PRECISION_MODEL,
-                  })
-                }
-                className="inline-flex items-center gap-1 rounded-md border border-amber-300/80 bg-white px-2 py-1 text-[10px] font-semibold text-amber-900 transition-colors hover:bg-amber-100/60 disabled:opacity-50 dark:border-amber-700/70 dark:bg-[#09090B] dark:text-amber-200 dark:hover:bg-amber-950/60"
-              >
-                <RefreshCw className="h-2.5 w-2.5" />
-                <span>Ponovi za rokopis (natančnejši model)</span>
-              </button>
-            </div>
+            {!isConfirmedLocked && (
+              <div className="flex items-center justify-end">
+                <button
+                  type="button"
+                  disabled={isBusy}
+                  onClick={() =>
+                    reanalyzeDocument(selectedDocument.uid, {
+                      modelOverride: HANDWRITING_PRECISION_MODEL,
+                    })
+                  }
+                  className="inline-flex items-center gap-1 rounded-md border border-amber-300/80 bg-white px-2 py-1 text-[10px] font-semibold text-amber-900 transition-colors hover:bg-amber-100/60 disabled:opacity-50 dark:border-amber-700/70 dark:bg-[#09090B] dark:text-amber-200 dark:hover:bg-amber-950/60"
+                >
+                  <RefreshCw className="h-2.5 w-2.5" />
+                  <span>Ponovi za rokopis (natančnejši model)</span>
+                </button>
+              </div>
+            )}
           </div>
         )}
 
@@ -411,6 +575,26 @@ export function MetadataEditor() {
           >
             <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-600 dark:text-amber-400" />
             <span>{OWN_COMPANY_RECIPIENT_WARNING}</span>
+          </div>
+        )}
+
+        {suspiciousYear !== null && (
+          <div
+            role="alert"
+            className="flex items-start gap-2 rounded-lg border border-amber-300/90 bg-amber-50/90 px-3 py-2 text-[11px] font-semibold text-amber-950 dark:border-amber-700/70 dark:bg-amber-950/45 dark:text-amber-200"
+          >
+            <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-600 dark:text-amber-400" />
+            <span>{formatSuspiciousYearWarning(suspiciousYear)}</span>
+          </div>
+        )}
+
+        {genericHandwritingDesc && (
+          <div
+            role="alert"
+            className="flex items-start gap-2 rounded-lg border border-amber-300/90 bg-amber-50/90 px-3 py-2 text-[11px] font-semibold text-amber-950 dark:border-amber-700/70 dark:bg-amber-950/45 dark:text-amber-200"
+          >
+            <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-600 dark:text-amber-400" />
+            <span>{GENERIC_HANDWRITING_DESCRIPTION_WARNING}</span>
           </div>
         )}
 
@@ -443,9 +627,10 @@ export function MetadataEditor() {
               id="meta-id"
               type="number"
               min={1}
+              disabled={isConfirmedLocked}
               value={meta.id}
               onChange={(e) =>
-                updateDocumentMetadata(selectedDocument.uid, {
+                applyFieldPatch({
                   id: Math.max(1, Number(e.target.value) || 1),
                 })
               }
@@ -462,10 +647,11 @@ export function MetadataEditor() {
             <input
               id="meta-datum"
               type="text"
+              disabled={isConfirmedLocked}
               value={meta.datumPrejema}
               placeholder="12.11.2026"
               onChange={(e) =>
-                updateDocumentMetadata(selectedDocument.uid, {
+                applyFieldPatch({
                   datumPrejema: e.target.value,
                 })
               }
@@ -502,9 +688,10 @@ export function MetadataEditor() {
             />
             <select
               id="meta-vrsta"
+              disabled={isConfirmedLocked}
               value={meta.vrstaDokumenta}
               onChange={(e) =>
-                updateDocumentMetadata(selectedDocument.uid, {
+                applyFieldPatch({
                   vrstaDokumenta: e.target.value as VrstaDokumenta,
                 })
               }
@@ -526,9 +713,10 @@ export function MetadataEditor() {
             />
             <select
               id="meta-podjetje"
+              disabled={isConfirmedLocked}
               value={meta.podjetje}
               onChange={(e) =>
-                updateDocumentMetadata(selectedDocument.uid, {
+                applyFieldPatch({
                   podjetje: e.target.value,
                 })
               }
@@ -569,11 +757,11 @@ export function MetadataEditor() {
             <input
               id="meta-int-fakt"
               type="text"
-              disabled={!isInvoice}
+              disabled={isConfirmedLocked || !isInvoice}
               value={meta.stInterneFakture}
               placeholder={isInvoice ? "IR-2026-089" : "—"}
               onChange={(e) =>
-                updateDocumentMetadata(selectedDocument.uid, {
+                applyFieldPatch({
                   stInterneFakture: e.target.value,
                 })
               }
@@ -593,11 +781,11 @@ export function MetadataEditor() {
             <input
               id="meta-dob-fakt"
               type="text"
-              disabled={!isInvoice}
+              disabled={isConfirmedLocked || !isInvoice}
               value={meta.stDobaviteljeveFakture}
               placeholder={isInvoice ? "412/3" : "—"}
               onChange={(e) =>
-                updateDocumentMetadata(selectedDocument.uid, {
+                applyFieldPatch({
                   stDobaviteljeveFakture: e.target.value,
                 })
               }
@@ -618,10 +806,11 @@ export function MetadataEditor() {
           <input
             id="meta-naslovnik"
             type="text"
+            disabled={isConfirmedLocked}
             value={meta.naslovnik}
             placeholder="OBČINA LJUBLJANA ali GEO-MERITVE D.O.O."
             onChange={(e) =>
-              updateDocumentMetadata(selectedDocument.uid, {
+              applyFieldPatch({
                 naslovnik: e.target.value.toUpperCase(),
               })
             }
@@ -638,10 +827,11 @@ export function MetadataEditor() {
           <textarea
             id="meta-storitev"
             rows={2}
+            disabled={isConfirmedLocked}
             value={meta.vrstaStoritve}
             placeholder="Kratek opis storitve ali zadeve"
             onChange={(e) =>
-              updateDocumentMetadata(selectedDocument.uid, {
+              applyFieldPatch({
                 vrstaStoritve: e.target.value.toUpperCase(),
               })
             }
@@ -658,10 +848,11 @@ export function MetadataEditor() {
               type="number"
               step="0.01"
               min="0"
+              disabled={isConfirmedLocked}
               value={meta.neto ?? ""}
               placeholder="0.00"
               onChange={(e) =>
-                updateDocumentMetadata(selectedDocument.uid, {
+                applyFieldPatch({
                   neto: parseNumberInput(e.target.value),
                 })
               }
@@ -676,10 +867,11 @@ export function MetadataEditor() {
               type="number"
               step="0.01"
               min="0"
+              disabled={isConfirmedLocked}
               value={meta.ddv ?? ""}
               placeholder="0.00"
               onChange={(e) =>
-                updateDocumentMetadata(selectedDocument.uid, {
+                applyFieldPatch({
                   ddv: parseNumberInput(e.target.value),
                 })
               }
@@ -694,10 +886,11 @@ export function MetadataEditor() {
               type="number"
               step="0.01"
               min="0"
+              disabled={isConfirmedLocked}
               value={meta.bruto ?? ""}
               placeholder="0.00"
               onChange={(e) =>
-                updateDocumentMetadata(selectedDocument.uid, {
+                applyFieldPatch({
                   bruto: parseNumberInput(e.target.value),
                 })
               }
@@ -707,32 +900,42 @@ export function MetadataEditor() {
         </div>
 
         <div className="grid grid-cols-2 gap-2.5 pt-0.5">
-          <label className="flex cursor-pointer items-center gap-2 rounded-md border border-slate-200/80 bg-[#F8FAFC] px-2.5 py-1.5 text-xs text-slate-700 dark:border-slate-800 dark:bg-[#09090B] dark:text-zinc-300">
+          <label
+            className={`flex items-center gap-2 rounded-md border border-slate-200/80 bg-[#F8FAFC] px-2.5 py-1.5 text-xs text-slate-700 dark:border-slate-800 dark:bg-[#09090B] dark:text-zinc-300 ${
+              isConfirmedLocked ? "cursor-not-allowed opacity-70" : "cursor-pointer"
+            }`}
+          >
             <input
               type="checkbox"
+              disabled={isConfirmedLocked}
               checked={meta.placano === "plačano"}
               onChange={(e) =>
-                updateDocumentMetadata(selectedDocument.uid, {
+                applyFieldPatch({
                   placano: e.target.checked ? "plačano" : "",
                 })
               }
-              className="h-3.5 w-3.5 rounded border-slate-300 text-[#0F766E] focus:ring-[#0F766E]"
+              className="h-3.5 w-3.5 rounded border-slate-300 text-[#0F766E] focus:ring-[#0F766E] disabled:cursor-not-allowed"
             />
             <span>Plačano</span>
           </label>
 
-          <label className="flex cursor-pointer items-center gap-2 rounded-md border border-slate-200/80 bg-[#F8FAFC] px-2.5 py-1.5 text-xs text-slate-700 dark:border-slate-800 dark:bg-[#09090B] dark:text-zinc-300">
+          <label
+            className={`flex items-center gap-2 rounded-md border border-slate-200/80 bg-[#F8FAFC] px-2.5 py-1.5 text-xs text-slate-700 dark:border-slate-800 dark:bg-[#09090B] dark:text-zinc-300 ${
+              isConfirmedLocked ? "cursor-not-allowed opacity-70" : "cursor-pointer"
+            }`}
+          >
             <input
               type="checkbox"
+              disabled={isConfirmedLocked}
               checked={meta.zalozenaSredstva === "založena sredstva"}
               onChange={(e) =>
-                updateDocumentMetadata(selectedDocument.uid, {
+                applyFieldPatch({
                   zalozenaSredstva: e.target.checked
                     ? "založena sredstva"
                     : "",
                 })
               }
-              className="h-3.5 w-3.5 rounded border-slate-300 text-[#0F766E] focus:ring-[#0F766E]"
+              className="h-3.5 w-3.5 rounded border-slate-300 text-[#0F766E] focus:ring-[#0F766E] disabled:cursor-not-allowed"
             />
             <span>Založena sredstva</span>
           </label>
@@ -803,6 +1006,26 @@ export function MetadataEditor() {
             </div>
           )}
 
+        {saveSuccessMessage && (
+          <div
+            role="status"
+            className="mb-2 flex items-center justify-between gap-2 rounded-md border border-emerald-200/80 bg-emerald-50 px-2.5 py-1.5 text-[11px] font-medium text-emerald-800 dark:border-emerald-900/60 dark:bg-emerald-950/40 dark:text-emerald-200"
+          >
+            <span className="inline-flex items-center gap-1.5">
+              <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
+              {saveSuccessMessage}
+            </span>
+            <button
+              type="button"
+              onClick={() => setSaveSuccessMessage(null)}
+              aria-label="Zapri obvestilo"
+              className="rounded p-0.5 hover:bg-emerald-100 dark:hover:bg-emerald-900/40"
+            >
+              <X className="h-3 w-3" />
+            </button>
+          </div>
+        )}
+
         {submitError && (
           <p
             role="alert"
@@ -813,39 +1036,101 @@ export function MetadataEditor() {
         )}
 
         <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-          <button
-            type="button"
-            onClick={handleConfirm}
-            className="inline-flex items-center justify-center gap-1.5 rounded-lg bg-[#0F766E] px-3 py-2 text-xs font-semibold text-white transition-colors hover:bg-[#0D625B] dark:bg-[#14B8A6] dark:text-[#09090B] dark:hover:bg-[#2DD4BF]"
-          >
-            {confirmFlash ? (
-              <>
-                <Check className="h-3.5 w-3.5" />
-                <span>Potrjeno</span>
-              </>
-            ) : (
-              <>
-                <CheckCircle2 className="h-3.5 w-3.5" />
-                <span>Potrdi dokument</span>
-              </>
-            )}
-          </button>
+          {isConfirmedEditing ? (
+            <>
+              <button
+                type="button"
+                disabled={savingConfirmed}
+                onClick={() => void handleSaveConfirmedChanges()}
+                className="inline-flex items-center justify-center gap-1.5 rounded-lg bg-[#0F766E] px-3 py-2 text-xs font-semibold text-white transition-colors hover:bg-[#0D625B] disabled:opacity-50 dark:bg-[#14B8A6] dark:text-[#09090B] dark:hover:bg-[#2DD4BF]"
+              >
+                {savingConfirmed ? (
+                  <>
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    <span>Shranjujem...</span>
+                  </>
+                ) : (
+                  <>
+                    <Check className="h-3.5 w-3.5" />
+                    <span>Shrani spremembe</span>
+                  </>
+                )}
+              </button>
 
-          <button
-            type="button"
-            onClick={() => void handleDownloadRenamedPdf()}
-            title={
-              isPdfDoc
-                ? "Prenesi preimenovan PDF v mapo Prenosi (Downloads)"
-                : "Prenesi preimenovano datoteko v mapo Prenosi (Downloads)"
-            }
-            className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-slate-200/80 bg-white px-3 py-2 text-xs font-medium text-[#0F172A] transition-colors hover:bg-slate-50 dark:border-slate-800 dark:bg-[#09090B] dark:text-[#FAFAFA] dark:hover:bg-zinc-900"
-          >
-            <Download className="h-3.5 w-3.5 text-slate-500 dark:text-zinc-400" />
-            <span>
-              {isPdfDoc ? "Prenesi preimenovan PDF" : "Prenesi datoteko"}
-            </span>
-          </button>
+              <button
+                type="button"
+                disabled={savingConfirmed}
+                onClick={handleCancelEditingConfirmed}
+                className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-slate-200/80 bg-white px-3 py-2 text-xs font-medium text-[#0F172A] transition-colors hover:bg-slate-50 disabled:opacity-50 dark:border-slate-800 dark:bg-[#09090B] dark:text-[#FAFAFA] dark:hover:bg-zinc-900"
+              >
+                <X className="h-3.5 w-3.5 text-slate-500 dark:text-zinc-400" />
+                <span>Prekliči urejanje</span>
+              </button>
+            </>
+          ) : isConfirmedLocked ? (
+            <>
+              <button
+                type="button"
+                onClick={handleStartEditingConfirmed}
+                className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-[#0F766E]/40 bg-[#0F766E]/10 px-3 py-2 text-xs font-semibold text-[#0F766E] transition-colors hover:bg-[#0F766E]/15 dark:border-[#14B8A6]/40 dark:bg-[#14B8A6]/15 dark:text-[#2DD4BF] dark:hover:bg-[#14B8A6]/25"
+              >
+                <Pencil className="h-3.5 w-3.5" />
+                <span>Uredi dokument</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => void handleDownloadRenamedPdf()}
+                title={
+                  isPdfDoc
+                    ? "Prenesi preimenovan PDF v mapo Prenosi (Downloads)"
+                    : "Prenesi preimenovano datoteko v mapo Prenosi (Downloads)"
+                }
+                className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-slate-200/80 bg-white px-3 py-2 text-xs font-medium text-[#0F172A] transition-colors hover:bg-slate-50 dark:border-slate-800 dark:bg-[#09090B] dark:text-[#FAFAFA] dark:hover:bg-zinc-900"
+              >
+                <Download className="h-3.5 w-3.5 text-slate-500 dark:text-zinc-400" />
+                <span>
+                  {isPdfDoc ? "Prenesi preimenovan PDF" : "Prenesi datoteko"}
+                </span>
+              </button>
+            </>
+          ) : (
+            <>
+              <button
+                type="button"
+                onClick={handleConfirm}
+                className="inline-flex items-center justify-center gap-1.5 rounded-lg bg-[#0F766E] px-3 py-2 text-xs font-semibold text-white transition-colors hover:bg-[#0D625B] dark:bg-[#14B8A6] dark:text-[#09090B] dark:hover:bg-[#2DD4BF]"
+              >
+                {confirmFlash ? (
+                  <>
+                    <Check className="h-3.5 w-3.5" />
+                    <span>Potrjeno</span>
+                  </>
+                ) : (
+                  <>
+                    <CheckCircle2 className="h-3.5 w-3.5" />
+                    <span>Potrdi dokument</span>
+                  </>
+                )}
+              </button>
+
+              <button
+                type="button"
+                onClick={() => void handleDownloadRenamedPdf()}
+                title={
+                  isPdfDoc
+                    ? "Prenesi preimenovan PDF v mapo Prenosi (Downloads)"
+                    : "Prenesi preimenovano datoteko v mapo Prenosi (Downloads)"
+                }
+                className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-slate-200/80 bg-white px-3 py-2 text-xs font-medium text-[#0F172A] transition-colors hover:bg-slate-50 dark:border-slate-800 dark:bg-[#09090B] dark:text-[#FAFAFA] dark:hover:bg-zinc-900"
+              >
+                <Download className="h-3.5 w-3.5 text-slate-500 dark:text-zinc-400" />
+                <span>
+                  {isPdfDoc ? "Prenesi preimenovan PDF" : "Prenesi datoteko"}
+                </span>
+              </button>
+            </>
+          )}
         </div>
       </div>
     </div>

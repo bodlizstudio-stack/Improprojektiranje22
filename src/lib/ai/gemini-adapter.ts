@@ -368,6 +368,7 @@ export async function extractWithGeminiAdapter({
     companies,
     "gemini",
     providerLabel,
-    isScannedPdf ? true : trimmedText.length >= 15
+    isScannedPdf ? true : trimmedText.length >= 15,
+    { fileName, sourceText: text }
   );
 }

@@ -10,6 +10,7 @@ import {
   type FilenameRenderOptions,
 } from "@/lib/schemas/document";
 import { isBrowserOnlyStorage } from "@/lib/runtime-mode";
+import { checkRateLimit, getClientIp } from "@/lib/security/rate-limit";
 import { validateUploadedDocumentBuffer } from "@/lib/security/pdf-validator";
 import {
   SESSION_COOKIE_NAME,
@@ -107,7 +108,7 @@ async function buildArchiveZipResponse({
     const fileBuffer = await readPdfFromLocalArchive(relPath);
     if (!fileBuffer) {
       console.warn(
-        `[export-zip] Preskočena manjkajoča datoteka v arhivu za dokument #${record.docId} (${record.id}): ${relPath}`
+        `[export-zip] Preskočena manjkajoča datoteka v arhivu za dokument #${record.docId} (id=${record.id}).`
       );
       skippedDocs.push(`#${record.docId} (${record.originalFileName})`);
       continue;
@@ -176,32 +177,6 @@ async function buildArchiveZipResponse({
   });
 }
 
-export async function GET(request: NextRequest) {
-  const token = request.cookies.get(SESSION_COOKIE_NAME)?.value;
-  const session = await verifySessionToken(token);
-  if (!session) {
-    return NextResponse.json(
-      { error: "Nepooblaščen dostop." },
-      { status: 401 }
-    );
-  }
-
-  const idsParam = request.nextUrl.searchParams.get("ids")?.trim();
-  const documentIds = idsParam
-    ? idsParam
-        .split(",")
-        .map((s) => s.trim())
-        .filter(Boolean)
-    : undefined;
-
-  return buildArchiveZipResponse({
-    documentIds,
-    batchDate: request.nextUrl.searchParams.get("batchDate"),
-    filenameTemplate: request.nextUrl.searchParams.get("filenameTemplate"),
-    filenameCaseStyle: request.nextUrl.searchParams.get("filenameCaseStyle"),
-  });
-}
-
 export async function POST(request: NextRequest) {
   const token = request.cookies.get(SESSION_COOKIE_NAME)?.value;
   const session = await verifySessionToken(token);
@@ -212,14 +187,32 @@ export async function POST(request: NextRequest) {
     );
   }
 
+  const clientIp = getClientIp(request);
+  const limitResult = checkRateLimit(
+    `export-zip:${clientIp}`,
+    20,
+    60 * 1000
+  );
+  if (!limitResult.allowed) {
+    return NextResponse.json(
+      {
+        error: `Presežena omejitev ZIP izvozov. Počakajte ${limitResult.retryAfterSeconds} sekund.`,
+      },
+      {
+        status: 429,
+        headers: { "Retry-After": String(limitResult.retryAfterSeconds) },
+      }
+    );
+  }
+
   const contentType = (request.headers.get("content-type") || "").toLowerCase();
 
   if (contentType.includes("application/json")) {
     let jsonBody: unknown;
     try {
       jsonBody = await request.json();
-    } catch (err) {
-      console.error("[export-zip] JSON parse error:", err);
+    } catch {
+      console.error("[export-zip] Neveljaven JSON zahteve.");
       return NextResponse.json(
         { error: "Neveljavno JSON telo zahteve za ZIP izvoz." },
         { status: 400 }
@@ -228,10 +221,7 @@ export async function POST(request: NextRequest) {
 
     const parsedJson = ExportZipJsonRequestSchema.safeParse(jsonBody);
     if (!parsedJson.success) {
-      console.error(
-        "[export-zip] JSON validation error:",
-        parsedJson.error.issues
-      );
+      console.error("[export-zip] Neveljavni JSON parametri za ZIP izvoz.");
       return NextResponse.json(
         {
           error:
@@ -254,15 +244,16 @@ export async function POST(request: NextRequest) {
   try {
     formData = await request.formData();
   } catch (err) {
-    console.error("[export-zip] FormData parse error:", err);
-    const reason =
-      err instanceof Error && err.message ? err.message : "neznana napaka";
-    const isBodyTooLarge = /size|limit|exceeded|length|10mb|body/i.test(reason);
+    const rawMsg = err instanceof Error ? err.message : "";
+    const isBodyTooLarge = /size|limit|exceeded|length|10mb|body/i.test(rawMsg);
+    console.error(
+      `[export-zip] Napaka pri branju FormData (tooLarge=${isBodyTooLarge}).`
+    );
     return NextResponse.json(
       {
         error: isBodyTooLarge
-          ? `Paket datotek presega dovoljeno velikost zahteve (${reason}).`
-          : `Branje poslanih podatkov obrazca za ZIP izvoz ni uspelo (${reason}).`,
+          ? "Paket datotek presega dovoljeno velikost zahteve."
+          : "Branje poslanih podatkov obrazca za ZIP izvoz ni uspelo.",
       },
       { status: isBodyTooLarge ? 413 : 400 }
     );
@@ -270,7 +261,7 @@ export async function POST(request: NextRequest) {
 
   const manifestRaw = formData.get("manifest");
   if (typeof manifestRaw !== "string") {
-    console.error("[export-zip] Missing manifest field in FormData.");
+    console.error("[export-zip] Manjka manifest v FormData.");
     return NextResponse.json(
       { error: "Manjka manifest dokumentov." },
       { status: 400 }
@@ -280,8 +271,8 @@ export async function POST(request: NextRequest) {
   let manifestJson: unknown;
   try {
     manifestJson = JSON.parse(manifestRaw);
-  } catch (err) {
-    console.error("[export-zip] Manifest JSON parse error:", err);
+  } catch {
+    console.error("[export-zip] Neveljaven JSON manifest.");
     return NextResponse.json(
       { error: "Manifest dokumentov ni veljaven JSON." },
       { status: 400 }
@@ -293,10 +284,7 @@ export async function POST(request: NextRequest) {
     ? ExportZipDraftManifestSchema.safeParse(manifestJson)
     : ExportZipManifestSchema.safeParse(manifestJson);
   if (!parsedManifest.success) {
-    console.error(
-      "[export-zip] Manifest validation error:",
-      parsedManifest.error.issues
-    );
+    console.error("[export-zip] Napaka validacije manifesta za ZIP izvoz.");
     const firstIssue = parsedManifest.error.issues[0];
     const issuePath =
       firstIssue && firstIssue.path.length > 0
@@ -317,7 +305,7 @@ export async function POST(request: NextRequest) {
     const fileEntry = formData.get(item.fileKey);
     if (!(fileEntry instanceof File)) {
       console.error(
-        `[export-zip] Missing fileKey="${item.fileKey}" for document #${item.document.id}.`
+        `[export-zip] Manjka datoteka za dokument #${item.document.id}.`
       );
       return NextResponse.json(
         {
@@ -331,7 +319,7 @@ export async function POST(request: NextRequest) {
     const validation = validateUploadedDocumentBuffer(buffer, fileEntry.name);
     if (!validation.valid) {
       console.error(
-        `[export-zip] Invalid uploaded file for document #${item.document.id}: ${validation.error}`
+        `[export-zip] Zavrnjena datoteka za dokument #${item.document.id}.`
       );
       return NextResponse.json(
         {

@@ -11,7 +11,7 @@ export default function LoginPage() {
   const router = useRouter();
   const [authMode, setAuthMode] = useState<AuthMode | null>(null);
   const [accessCode, setAccessCode] = useState("");
-  const [email, setEmail] = useState("admin@inpro22.si");
+  const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [showPassword, setShowPassword] = useState(false);
   const [error, setError] = useState<string | null>(null);

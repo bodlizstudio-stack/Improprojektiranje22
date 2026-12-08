@@ -1,9 +1,10 @@
 "use client";
 
-import { FileText, Trash2 } from "lucide-react";
-import { useState } from "react";
+import { Clock, FileText, Loader2, Trash2 } from "lucide-react";
+import { useEffect, useState } from "react";
 import { ClearDeskModal } from "@/components/dashboard/clear-desk-modal";
 import {
+  formatElapsedSeconds,
   useDocumentStore,
   type DocumentStatus,
 } from "@/context/document-store";
@@ -51,6 +52,17 @@ export function DocumentList() {
     removeDocument,
   } = useDocumentStore();
   const [clearModalOpen, setClearModalOpen] = useState(false);
+  const [nowMs, setNowMs] = useState(() => Date.now());
+
+  const hasProcessing = documents.some((d) => d.status === "processing");
+  useEffect(() => {
+    if (!hasProcessing) return;
+    setNowMs(Date.now());
+    const id = setInterval(() => {
+      setNowMs(Date.now());
+    }, 1000);
+    return () => clearInterval(id);
+  }, [hasProcessing]);
 
   const confirmedCount = documents.filter(
     (d) => d.status === "confirmed"
@@ -135,6 +147,26 @@ export function DocumentList() {
                     {showExtBadge && (
                       <span className="rounded bg-slate-200/70 px-1 py-0.5 font-mono text-[9px] font-semibold uppercase text-slate-600 dark:bg-zinc-700/70 dark:text-zinc-300">
                         {ext.slice(1)}
+                      </span>
+                    )}
+                    {doc.status === "processing" && (
+                      <span
+                        title="Čas AI pregleda"
+                        className="inline-flex items-center gap-1 rounded bg-sky-100 px-1.5 py-0.5 font-mono text-[9px] font-semibold tabular-nums text-sky-700 dark:bg-sky-950/60 dark:text-sky-300"
+                      >
+                        <Loader2 className="h-2.5 w-2.5 animate-spin" />
+                        <span>
+                          {formatElapsedSeconds(
+                            doc.processingStartedAt ?? nowMs,
+                            nowMs
+                          )}
+                        </span>
+                      </span>
+                    )}
+                    {doc.status === "queued" && (
+                      <span className="inline-flex items-center gap-1 rounded bg-slate-100 px-1.5 py-0.5 text-[9px] font-medium text-slate-500 dark:bg-zinc-800 dark:text-zinc-400">
+                        <Clock className="h-2.5 w-2.5" />
+                        <span>Čaka</span>
                       </span>
                     )}
                     {doc.status === "manual" && (

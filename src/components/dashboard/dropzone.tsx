@@ -3,6 +3,7 @@
 import { AlertCircle, FileUp, Plus, X } from "lucide-react";
 import { useRef, useState } from "react";
 import { useDocumentStore } from "@/context/document-store";
+import { extractDroppedFilesFromDataTransfer } from "@/lib/upload-reader";
 
 export function Dropzone() {
   const {
@@ -43,7 +44,13 @@ export function Dropzone() {
         onDrop={async (e) => {
           e.preventDefault();
           setDragging(false);
-          await handleFiles(e.dataTransfer.files);
+          const filesPromise = extractDroppedFilesFromDataTransfer(
+            e.dataTransfer
+          );
+          const dropped = await filesPromise;
+          if (dropped.length > 0) {
+            await uploadFiles(dropped);
+          }
         }}
         className={`group cursor-pointer border border-dashed transition-colors ${
           hasDocuments
@@ -61,8 +68,13 @@ export function Dropzone() {
           multiple
           className="hidden"
           onChange={async (e) => {
-            await handleFiles(e.target.files);
-            e.target.value = "";
+            const picked = e.target.files ? Array.from(e.target.files) : [];
+            if (picked.length > 0) {
+              await uploadFiles(picked);
+            }
+            if (inputRef.current) {
+              inputRef.current.value = "";
+            }
           }}
         />
 
@@ -71,7 +83,7 @@ export function Dropzone() {
             <div className="flex items-center gap-2 text-xs text-slate-500 dark:text-zinc-400">
               <FileUp className="h-3.5 w-3.5 text-[#0F766E] dark:text-[#2DD4BF]" />
               <span>
-                Povlecite dodatne datoteke sem (PDF, slike, DOCX, XLSX, TXT, EML, DXF, DWG · največ {maxUploadMb} MB{storageMode === "browser" ? " na datoteko za AI branje" : ""})
+                Povlecite dodatne datoteke sem (PDF, slike, DOCX, XLSX, TXT, EML, DXF, DWG ali ZIP · največ {maxUploadMb} MB{storageMode === "browser" ? " na datoteko za AI branje" : ""})
               </span>
             </div>
             <span className="inline-flex shrink-0 items-center gap-1 rounded-md bg-[#0F766E] px-2.5 py-1 text-[11px] font-semibold text-white transition-colors group-hover:bg-[#0D625B] dark:bg-[#14B8A6] dark:text-[#09090B]">
@@ -90,7 +102,7 @@ export function Dropzone() {
                   Povlecite dokumente sem ali kliknite za nalaganje
                 </p>
                 <p className="mt-0.5 text-xs text-slate-500 dark:text-zinc-400">
-                  Podprto: PDF, slike (JPG, PNG, WEBP), Word/Excel/besedila (DOCX, XLSX, TXT, EML) ter CAD načrti (DXF, DWG) · največ {maxUploadMb} MB{storageMode === "browser" ? " na datoteko za AI branje" : ""}
+                  Podprto: PDF, slike (JPG, PNG, WEBP), Word/Excel/besedila (DOCX, XLSX, TXT, EML), CAD (DXF, DWG) ter ZIP arhivi · največ {maxUploadMb} MB{storageMode === "browser" ? " na datoteko za AI branje" : ""}
                 </p>
               </div>
             </div>

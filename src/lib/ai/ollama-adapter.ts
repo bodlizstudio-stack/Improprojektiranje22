@@ -58,7 +58,8 @@ export async function extractWithOllamaAdapter({
       companies,
       "ollama",
       `Lokalni AI (${model})`,
-      text.trim().length >= 15
+      text.trim().length >= 15,
+      { fileName, sourceText: text }
     );
   } finally {
     clearTimeout(timer);

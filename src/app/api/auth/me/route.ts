@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { getAiRuntimeInfo } from "@/lib/ai";
-import { getRuntimeModeInfo } from "@/lib/runtime-mode";
+import { getRuntimeModeInfo, isBrowserOnlyStorage } from "@/lib/runtime-mode";
 import {
   SESSION_COOKIE_NAME,
   verifySessionToken,
@@ -31,6 +31,6 @@ export async function GET(request: NextRequest) {
     ...modeInfo,
     ai,
     aiUsage,
-    archive: getArchiveRuntimeInfo(),
+    archive: isBrowserOnlyStorage() ? null : getArchiveRuntimeInfo(),
   });
 }

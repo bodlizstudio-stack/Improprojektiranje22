@@ -26,18 +26,36 @@ export function AppHeader() {
     confirmedDocuments,
     documents,
     userEmail,
+    storageMode,
+    clearBrowserWorkspaceOnLogout,
   } = useDocumentStore();
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [loggingOut, setLoggingOut] = useState(false);
+  const [logoutConfirmOpen, setLogoutConfirmOpen] = useState(false);
 
-  const handleLogout = async () => {
+  const performServerLogout = async (clearBrowserData: boolean) => {
     setLoggingOut(true);
     try {
+      if (clearBrowserData && storageMode === "browser") {
+        await clearBrowserWorkspaceOnLogout();
+      }
       await fetch("/api/auth/logout", { method: "POST" });
     } finally {
+      setLogoutConfirmOpen(false);
       router.push("/login");
       router.refresh();
     }
+  };
+
+  const handleLogoutClick = async () => {
+    if (
+      storageMode === "browser" &&
+      (documents.length > 0 || confirmedDocuments.length > 0)
+    ) {
+      setLogoutConfirmOpen(true);
+      return;
+    }
+    await performServerLogout(storageMode === "browser");
   };
 
   const navItems = [
@@ -126,7 +144,7 @@ export function AppHeader() {
                     : ""
                 } · Hitrost: ${
                   queueSpeed === "auto"
-                    ? "samodejna hitrost"
+                    ? "plačljivi API · samodejno hitro (~0,6 s)"
                     : queueSpeed === "free_safe"
                     ? "13 s premor"
                     : "0,5 s premor"
@@ -187,7 +205,7 @@ export function AppHeader() {
 
             <button
               type="button"
-              onClick={handleLogout}
+              onClick={handleLogoutClick}
               disabled={loggingOut}
               title="Odjava iz sistema"
               className="inline-flex h-8 items-center gap-1.5 rounded-md px-2 text-xs font-medium text-slate-500 transition-colors hover:bg-red-50 hover:text-red-600 disabled:opacity-50 dark:text-zinc-400 dark:hover:bg-red-950/40 dark:hover:text-red-400"
@@ -198,6 +216,53 @@ export function AppHeader() {
           </div>
         </div>
       </header>
+
+      {logoutConfirmOpen && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4 backdrop-blur-xs"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="logout-dialog-title"
+        >
+          <div className="w-full max-w-md rounded-2xl border border-slate-200 bg-white p-6 shadow-xl dark:border-slate-800 dark:bg-[#111113]">
+            <h2
+              id="logout-dialog-title"
+              className="text-base font-semibold text-[#0F172A] dark:text-[#FAFAFA]"
+            >
+              Odjava iz spletnega načina
+            </h2>
+            <p className="mt-2 text-xs leading-relaxed text-slate-600 dark:text-zinc-400">
+              V pomnilniku tega brskalnika so shranjeni dokumenti in evidenca. Na deljenih računalnikih priporočamo izbris lokalnih dokumentov ob odjavi.
+            </p>
+            <div className="mt-5 flex flex-col gap-2">
+              <button
+                type="button"
+                disabled={loggingOut}
+                onClick={() => void performServerLogout(true)}
+                className="inline-flex w-full items-center justify-center rounded-lg bg-[#0F766E] px-4 py-2 text-xs font-semibold text-white transition-colors hover:bg-[#0D625B] disabled:opacity-50 dark:bg-[#14B8A6] dark:text-[#09090B] dark:hover:bg-[#2DD4BF]"
+              >
+                Odjava in izbris lokalnih dokumentov iz brskalnika
+              </button>
+              <button
+                type="button"
+                disabled={loggingOut}
+                onClick={() => void performServerLogout(false)}
+                className="inline-flex w-full items-center justify-center rounded-lg border border-slate-200 bg-white px-4 py-2 text-xs font-medium text-slate-700 transition-colors hover:bg-slate-50 disabled:opacity-50 dark:border-slate-800 dark:bg-[#09090B] dark:text-zinc-300 dark:hover:bg-zinc-900"
+              >
+                Samo odjava (ohrani v brskalniku)
+              </button>
+              <button
+                type="button"
+                disabled={loggingOut}
+                onClick={() => setLogoutConfirmOpen(false)}
+                className="inline-flex w-full items-center justify-center rounded-lg px-4 py-1.5 text-xs font-medium text-slate-500 transition-colors hover:text-slate-700 dark:text-zinc-400 dark:hover:text-zinc-200"
+              >
+                Prekliči
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {settingsOpen && (
         <SettingsModal

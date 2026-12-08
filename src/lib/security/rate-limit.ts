@@ -60,12 +60,27 @@ export function checkRateLimit(
 }
 
 export function getClientIp(request: Request): string {
-  const forwarded = request.headers.get("x-forwarded-for");
-  if (forwarded) {
-    const first = forwarded.split(",")[0]?.trim();
+  const vercelForwarded = request.headers.get("x-vercel-forwarded-for");
+  if (vercelForwarded) {
+    const first = vercelForwarded.split(",")[0]?.trim();
     if (first) return first;
   }
+
+  const cfConnecting = request.headers.get("cf-connecting-ip")?.trim();
+  if (cfConnecting) return cfConnecting;
+
   const realIp = request.headers.get("x-real-ip")?.trim();
   if (realIp) return realIp;
-  return "127.0.0.1";
+
+  const forwarded = request.headers.get("x-forwarded-for");
+  if (forwarded) {
+    const parts = forwarded
+      .split(",")
+      .map((part) => part.trim())
+      .filter(Boolean);
+    const rightmost = parts[parts.length - 1];
+    if (rightmost) return rightmost;
+  }
+
+  return "local";
 }

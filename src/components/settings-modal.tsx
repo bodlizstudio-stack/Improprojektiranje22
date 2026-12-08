@@ -183,17 +183,17 @@ export function SettingsModal({
                 className="mt-1.5 w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs font-medium text-[#0F172A] focus:border-[#0F766E] focus:outline-none dark:border-[#27272A] dark:bg-[#18181B] dark:text-[#FAFAFA] dark:focus:border-[#14B8A6]"
               >
                 <option value="auto">
-                  Samodejno – najhitreje po zmožnostih API (priporočeno)
+                  Plačljivi API / Samodejno hitro – ~0,6 s premor (priporočeno)
                 </option>
                 <option value="fast">
-                  Plačljivi API / Lokalni AI (hitro – 0,5 s premor)
+                  Zelo hitro – 0,5 s fiksni premor
                 </option>
                 <option value="free_safe">
                   Brezplačni API (fiksno varno – 13 s premor med dokumenti)
                 </option>
               </select>
               <p className="mt-1 text-[11px] text-slate-500 dark:text-zinc-400">
-                Samodejni način začne hitro in se sam upočasni ter počaka ob morebitni omejitvi API (429), nato pa spet pospeši.
+                Privzeti hitri način za plačljivi Gemini API (Tier 1): obdeluje z ~0,6 s premorom in se samodejno upočasni ter počaka le ob morebitni napaki 429/503.
               </p>
             </div>
           </div>

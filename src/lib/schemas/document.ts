@@ -41,6 +41,18 @@ export const DEFAULT_COMPANIES: CompanyOption[] = [
     ],
   },
   {
+    code: "3",
+    name: "INPRO 22 INNOVATIVE DESIGN FZCO",
+    aliases: [
+      "INPRO 22 INNOVATIVE DESIGN",
+      "INPRO22 INNOVATIVE DESIGN FZCO",
+      "ENPRO22 INNOVATIVE DESIGN FZCO",
+      "INNOVATIVE DESIGN FZCO",
+      "INPRO 22 FZCO",
+      "INPRO FZCO",
+    ],
+  },
+  {
     code: "4",
     name: "INOVATIVNO PROJEKTIRANJE 22",
     aliases: ["PROJEKTIVA STUDIO 26"],
@@ -60,8 +72,10 @@ const LEGACY_CODE_2_NAMES = new Set([
 ]);
 
 /**
- * Samodejno posodobi shranjeni šifrant podjetij za šifro "2" iz starega naziva INPRO 22 D.O.O.
- * v INPRO GROUP D.O.O. ter dopolni stare vzdevke za prepoznavo starejših dokumentov.
+ * Samodejno posodobi shranjeni šifrant podjetij:
+ * - posodobi šifro "2" iz starega naziva INPRO 22 D.O.O. v INPRO GROUP D.O.O. z vzdevki,
+ * - doda manjkajočo šifro "3" (INPRO 22 INNOVATIVE DESIGN FZCO), če ta še ne obstaja,
+ *   ne da bi brisal druga uporabniška podjetja.
  */
 export function migrateCompaniesRegistry(
   companies: CompanyOption[]
@@ -70,7 +84,8 @@ export function migrateCompaniesRegistry(
     return { companies: DEFAULT_COMPANIES, migrated: true };
   }
 
-  const defaultCode2 = DEFAULT_COMPANIES[0]!;
+  const defaultCode2 =
+    DEFAULT_COMPANIES.find((c) => c.code === "2") ?? DEFAULT_COMPANIES[0]!;
   let migrated = false;
 
   const nextCompanies = companies.map((company) => {
@@ -117,6 +132,28 @@ export function migrateCompaniesRegistry(
     return company;
   });
 
+  const hasCode3 = nextCompanies.some((c) => c.code.trim() === "3");
+  if (!hasCode3) {
+    const defaultCode3 = DEFAULT_COMPANIES.find((c) => c.code === "3");
+    if (defaultCode3) {
+      const entry3: CompanyOption = {
+        code: defaultCode3.code,
+        name: defaultCode3.name,
+        aliases: [...defaultCode3.aliases],
+      };
+      const idx2 = nextCompanies.findIndex((c) => c.code.trim() === "2");
+      const idx4 = nextCompanies.findIndex((c) => c.code.trim() === "4");
+      if (idx2 >= 0) {
+        nextCompanies.splice(idx2 + 1, 0, entry3);
+      } else if (idx4 >= 0) {
+        nextCompanies.splice(idx4, 0, entry3);
+      } else {
+        nextCompanies.push(entry3);
+      }
+      migrated = true;
+    }
+  }
+
   return { companies: nextCompanies, migrated };
 }
 
@@ -158,6 +195,413 @@ export function isOwnCompanyName(
     }
   }
   return false;
+}
+
+export const GENERIC_HANDWRITING_DESCRIPTION_WARNING =
+  "Opis rokopisa je preveč splošen – uporabite 'Ponovi za rokopis' ali dopišite datum/projekt.";
+
+/**
+ * Zamenja morebitne podčrtaje `_` s presledkom, da v imenih datotek ne ustvarjajo lažnih ločil.
+ */
+export function replaceUnderscoresWithSpaces(value: string): string {
+  return value.replace(/_+/g, " ").replace(/\s{2,}/g, " ").trim();
+}
+
+const LEGAL_FORM_REGEX =
+  /(?:,\s*|\s+)D\.?\s*O\.?\s*O\.?(?=\s|$|,|;)|(?:,\s*|\s+)D\.?\s*N\.?\s*O\.?(?=\s|$|,|;)|(?:,\s*|\s+)D\.?\s*D\.?(?=\s|$|,|;)/gi;
+
+/**
+ * Odstrani pravne oblike (D.O.O., D.O.O, D.D., D.N.O.) iz naziva prejemnika/izdajatelja,
+ * ne da bi okrnil vmesno ime kraja (npr. "SAM D.O.O. DOMŽALE" -> "SAM DOMŽALE").
+ */
+export function cleanRecipientLegalForm(value: string): string {
+  const trimmed = replaceUnderscoresWithSpaces(value).toUpperCase();
+  if (!trimmed) return "";
+
+  const stripped = trimmed
+    .replace(LEGAL_FORM_REGEX, " ")
+    .replace(/^[,\s.\-]+|[,\s.\-]+$/g, "")
+    .replace(/\s{2,}/g, " ")
+    .trim();
+
+  return stripped || trimmed;
+}
+
+function normalizeTokenForComparison(token: string): string {
+  return token
+    .toUpperCase()
+    .replace(/[^A-ZČŠŽĆĐ0-9]/g, "")
+    .trim();
+}
+
+function wordsStemMatch(a: string, b: string): boolean {
+  const na = normalizeTokenForComparison(a);
+  const nb = normalizeTokenForComparison(b);
+  if (!na || !nb) return false;
+  if (na === nb) return true;
+  // Slovenski skloni iste besede/kraja (npr. DOMŽALAH/DOMŽALE ali neobstojni E v KOPRU/KOPER)
+  if (na.length >= 4 && nb.length >= 4) {
+    if (na.startsWith(nb.slice(0, 4)) || nb.startsWith(na.slice(0, 4))) {
+      return true;
+    }
+    if (na.slice(0, 3) === nb.slice(0, 3)) {
+      const stripVowels = (s: string) => s.replace(/[AEIOU]/g, "");
+      const ca = stripVowels(na);
+      const cb = stripVowels(nb);
+      if (ca.length >= 3 && ca === cb) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+/**
+ * Odstrani podvajanje naslovnika ter podvojene besede/kraje v opisu `vrstaStoritve`
+ * (npr. "POTRDILO O PLAČILU, ROLTEK" pri naslovniku "ROLTEK" -> "POTRDILO O PLAČILU",
+ * "SESTANEK V KOPRU, KOPER" -> "SESTANEK V KOPRU", "PZI MEŽIK, MEŽIK" -> "PZI MEŽIK").
+ */
+export function deduplicateServiceDescription(
+  description: string,
+  naslovnik: string
+): string {
+  const cleanedRaw = replaceUnderscoresWithSpaces(description)
+    .toUpperCase()
+    .replace(/\s*,\s*,+/g, ", ")
+    .replace(/^[,\s]+|[,\s]+$/g, "");
+  if (!cleanedRaw) return "";
+
+  const cleanNaslovnik = cleanRecipientLegalForm(naslovnik);
+  const naslovnikForms = new Set(
+    [naslovnik.trim().toUpperCase(), cleanNaslovnik].filter(Boolean)
+  );
+
+  const segments = cleanedRaw
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean);
+
+  if (segments.length === 0) return "";
+
+  // Odstrani segmente, ki so enaki naslovniku ali njegovemu predponskemu delu
+  const withoutRecipientSegments = segments.filter((seg) => {
+    const cleanSeg = cleanRecipientLegalForm(seg);
+    if (naslovnikForms.has(seg) || (cleanSeg && naslovnikForms.has(cleanSeg))) {
+      return false;
+    }
+    return true;
+  });
+
+  // Če bi odstranitev naslovnika izbrisala celoten opis (npr. na POŠTA/DOPIS), raje ohrani izvirni opis
+  const workingSegments =
+    withoutRecipientSegments.length > 0 ? withoutRecipientSegments : segments;
+
+  const dedupedSegments: string[] = [];
+  for (const seg of workingSegments) {
+    const segNorm = normalizeTokenForComparison(seg);
+    if (!segNorm) continue;
+
+    // Izpusti segment, če se enaka beseda ali kraj (tudi v drugem sklonu, npr. KOPRU vs KOPER)
+    // že pojavlja kot samostojna beseda v prejšnjih segmentih.
+    const previousWords = dedupedSegments
+      .join(" ")
+      .split(/\s+/)
+      .filter(Boolean);
+    const segWords = seg.split(/\s+/).filter(Boolean);
+
+    const isRedundantSingleTerm =
+      segWords.length <= 2 &&
+      segWords.every((sw) =>
+        previousWords.some((pw) => wordsStemMatch(pw, sw))
+      );
+
+    const isExactDuplicate = dedupedSegments.some(
+      (prev) => normalizeTokenForComparison(prev) === segNorm
+    );
+
+    if (!isExactDuplicate && !isRedundantSingleTerm) {
+      dedupedSegments.push(seg);
+    }
+  }
+
+  return dedupedSegments
+    .join(", ")
+    .replace(/\s*,\s*,+/g, ", ")
+    .replace(/^[,\s]+|[,\s]+$/g, "")
+    .trim();
+}
+
+/**
+ * Preveri, ali gre glede na ime datoteke ali vsebino za e-poštno sporočilo (EML ali izpis e-maila).
+ */
+export function isEmailDocumentContext(
+  fileName?: string,
+  sourceText?: string
+): boolean {
+  const lowerName = (fileName ?? "").trim().toLowerCase();
+  if (lowerName.endsWith(".eml")) return true;
+  if (/^(?:gmail|outlook|mail)[\s_-]/i.test(lowerName)) {
+    return true;
+  }
+
+  const text = sourceText ?? "";
+  if (!text) return false;
+  if (/mail\.google\.com|gmail\s+-/i.test(text)) {
+    return true;
+  }
+
+  let headerHits = 0;
+  if (/^(?:From|Od)\s*:/im.test(text)) headerHits++;
+  if (/^(?:To|Za)\s*:/im.test(text)) headerHits++;
+  if (/^(?:Subject|Zadeva)\s*:/im.test(text)) headerHits++;
+  return headerHits >= 2;
+}
+
+const INTERNAL_INPRO_EMAIL_DOMAIN_REGEX =
+  /@(?:inpro-projektiranje\.com|inpro22\.si|inprogroup\.si)\b/i;
+
+const INTERNAL_INPRO_PERSON_NAMES = new Set([
+  "LUKA POVHE",
+  "ŽIGA POVHE",
+  "ALENKA POVHE",
+  "ZALA POVHE",
+  "IGOR POVHE",
+  "JERNEJ JENSTERLE",
+  "SAMIR EMUŠIČ",
+  "MILAN KOSTREVC",
+  "DAMJAN PRUSNIK",
+  "DARČI HROVAT PODBEVŠEK",
+  "KLARA",
+  "PLAN DELA",
+  "ČOLN",
+  "DEDNA GORA",
+  "MALNI",
+]);
+
+function isEmailHeaderPartyInternal(headerValue: string): boolean {
+  const emailAddresses =
+    headerValue.match(/[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/gi) ?? [];
+  if (emailAddresses.length > 0) {
+    return emailAddresses.every((addr) =>
+      INTERNAL_INPRO_EMAIL_DOMAIN_REGEX.test(addr)
+    );
+  }
+  if (isOwnCompanyName(headerValue, DEFAULT_COMPANIES)) {
+    return true;
+  }
+  const upper = headerValue.trim().toUpperCase();
+  for (const name of INTERNAL_INPRO_PERSON_NAMES) {
+    if (upper.includes(name)) return true;
+  }
+  return false;
+}
+
+/**
+ * Preveri, ali besedilo vsebuje glavi pošiljatelja (`Od:` / `From:`) in prejemnika (`Za:` / `To:`).
+ */
+export function hasEmailAddressHeaders(sourceText?: string): boolean {
+  const text = sourceText ?? "";
+  if (!text) return false;
+  return (
+    /^(?:From|Od)\s*:\s*.+$/im.test(text) &&
+    /^(?:To|Za)\s*:\s*.+$/im.test(text)
+  );
+}
+
+/**
+ * Preveri, ali gre za interno e-pošto znotraj INPRO GROUP / INPRO 22 (tako pošiljatelj kot
+ * prejemnik imata domeno podjetja ali pripadata zaposlenim/lastnemu podjetju).
+ */
+export function isInternalInproEmailContext(sourceText?: string): boolean {
+  const text = sourceText ?? "";
+  if (!text) return false;
+  const fromMatch = /^(?:From|Od)\s*:\s*(.+)$/im.exec(text);
+  const toMatch = /^(?:To|Za)\s*:\s*(.+)$/im.exec(text);
+  if (!fromMatch?.[1] || !toMatch?.[1]) {
+    return false;
+  }
+  return (
+    isEmailHeaderPartyInternal(fromMatch[1]) &&
+    isEmailHeaderPartyInternal(toMatch[1])
+  );
+}
+
+/**
+ * Preveri, ali je naslovnik tipičen interni naslovnik/zaposleni pri e-pošti brez izvlečenih glav.
+ */
+export function isLikelyInternalEmailRecipient(
+  rawNaslovnik: string,
+  cleanedNaslovnik: string,
+  companies: CompanyOption[] = DEFAULT_COMPANIES
+): boolean {
+  if (
+    isOwnCompanyName(rawNaslovnik, companies) ||
+    isOwnCompanyName(cleanedNaslovnik, companies)
+  ) {
+    return true;
+  }
+  return INTERNAL_INPRO_PERSON_NAMES.has(cleanedNaslovnik.trim().toUpperCase());
+}
+
+/**
+ * Pretvori vse veljavne datume oblike `D.M.LLLL`, `D. M. LLLL`, `DD.M.LLLL`, `D.MM.LLLL`
+ * znotraj opisa `vrstaStoritve` v strogi zapis `DD.MM.LLLL` z vodilnimi ničlami
+ * (npr. `3.12.2026` -> `03.12.2026`, `13.3.2026` -> `13.03.2026`).
+ * Parcelnih številk in številk faktur (npr. `1245/2`, `1943-521`) ne spreminja.
+ */
+export function normalizeDatesInDescription(input: string): string {
+  if (!input) return "";
+  return input.replace(
+    /(?<![\d/.-])(\d{1,2})\.\s*(\d{1,2})\.\s*((?:19|20)\d{2})(?![\d/.-])/g,
+    (full, dStr: string, mStr: string, yStr: string) => {
+      const candidate = `${dStr.padStart(2, "0")}.${mStr.padStart(2, "0")}.${yStr}`;
+      return isValidSlovenianDate(candidate) ? candidate : full;
+    }
+  );
+}
+
+/**
+ * Za POŠTA / DOPIS pri e-poštnih dokumentih samodejno doda ", EMAIL" na konec opisa,
+ * če "EMAIL" še ni prisoten (brez podvajanja ali praznih vejic), pri čemer najprej
+ * skrajša osnovni opis, da se ", EMAIL" nikoli ne odreže.
+ */
+export function appendEmailSuffixIfNeeded(
+  vrstaDokumenta: VrstaDokumenta,
+  vrstaStoritve: string,
+  isEmail: boolean,
+  maxLength = 65
+): string {
+  const trimmed = replaceUnderscoresWithSpaces(vrstaStoritve)
+    .toUpperCase()
+    .replace(/[,\s]+$/g, "");
+  if (!isEmail || (vrstaDokumenta !== "POŠTA" && vrstaDokumenta !== "DOPIS")) {
+    return trimmed;
+  }
+
+  const baseWithoutTrailingEmail = trimmed
+    .replace(/(?:,\s*|\s+)EMAIL$/i, "")
+    .replace(/[,\s]+$/g, "")
+    .trim();
+
+  if (!baseWithoutTrailingEmail) return "EMAIL";
+
+  if (/\bEMAIL\b/i.test(baseWithoutTrailingEmail)) {
+    const truncatedWithEmail = truncateServiceDescription(trimmed, maxLength);
+    if (/\bEMAIL\b/i.test(truncatedWithEmail)) {
+      return truncatedWithEmail;
+    }
+  }
+
+  const suffix = ", EMAIL";
+  const maxBaseLen = Math.max(10, maxLength - suffix.length);
+  const truncatedBase = truncateServiceDescription(
+    baseWithoutTrailingEmail,
+    maxBaseLen
+  );
+  return `${truncatedBase}${suffix}`;
+}
+
+/**
+ * Zazna 4-mestno letnico v opisu `vrstaStoritve`, ki odstopa za več kot 1 leto
+ * od leta datuma prejema (npr. 2016 ob datumu prejema 2026). Katastrske / parcelne številke
+ * (npr. 1943-521, 1245/2) so izključene.
+ */
+export function findSuspiciousYearInDescription(
+  vrstaStoritve: string,
+  datumPrejema: string
+): number | null {
+  const dateParts = parseSlovenianDateParts(datumPrejema);
+  if (!dateParts) return null;
+
+  const trimmed = vrstaStoritve.trim();
+  if (!trimmed) return null;
+
+  const yearRegex = /(?<![/\d-])((?:19|20)\d{2})(?![/\d-])/g;
+  let match: RegExpExecArray | null;
+  while ((match = yearRegex.exec(trimmed)) !== null) {
+    const yearStr = match[1];
+    if (!yearStr) continue;
+    const candidateYear = Number(yearStr);
+    const before = trimmed.slice(0, match.index);
+    if (/(?:STAVB[AE]?|PARC(?:EL[AE]?)?|K\.?\s*O\.?)\s*$/i.test(before)) {
+      continue;
+    }
+    if (Math.abs(candidateYear - dateParts.year) > 1) {
+      return candidateYear;
+    }
+  }
+  return null;
+}
+
+export function formatSuspiciousYearWarning(year: number): string {
+  return `Preverite letnico v opisu (zaznana letnica ${year} odstopa od datuma prejema).`;
+}
+
+/**
+ * Preveri, ali je opis pri `POŠTA` (vključno s `PLAN DELA`) le generična oznaka rokopisa brez datuma/projekta.
+ */
+export function isGenericHandwritingDescription(
+  vrstaDokumenta: VrstaDokumenta,
+  vrstaStoritve: string
+): boolean {
+  if (vrstaDokumenta !== "POŠTA") {
+    return false;
+  }
+  const normalized = vrstaStoritve
+    .trim()
+    .toUpperCase()
+    .replace(/\s+/g, " ");
+  if (!normalized) return false;
+
+  // Če vsebuje konkreten datum (DD.MM.LLLL), ni le generičen opis
+  if (/\b\d{1,2}\.\d{1,2}\.\d{4}\b/.test(normalized)) {
+    return false;
+  }
+
+  const normalizedPlain = normalized
+    .replace(/\bEMAIL\b/g, "")
+    .replace(/[,;\s]+/g, " ")
+    .trim();
+
+  const genericPhrases = new Set([
+    "ROČNI ZAPIS",
+    "ROČNI ZAPISKI",
+    "ROČNI ZAPISEK",
+    "ZAPISKI",
+    "ZAPISKI ROČNI ZAPIS",
+    "ROČNI ZAPIS ZAPISKI",
+    "ZAPISI Z ROČNIMI PRIPISI",
+    "ZAPISKI Z ROČNIMI PRIPISI",
+    "ROČNI ZAPISI",
+    "ROČNI PRIPISI",
+  ]);
+
+  if (genericPhrases.has(normalizedPlain)) {
+    return true;
+  }
+
+  // Če so edine besede v opisu kombinacija rokopisnih splošnih besed
+  const tokens = normalizedPlain.split(/\s+/).filter(Boolean);
+  const genericTokens = new Set([
+    "ROČNI",
+    "ROČNE",
+    "ROČNA",
+    "ROČNIMI",
+    "ZAPIS",
+    "ZAPISI",
+    "ZAPISKI",
+    "ZAPISEK",
+    "PRIPIS",
+    "PRIPISI",
+    "Z",
+    "IN",
+    "TER",
+  ]);
+  return (
+    tokens.length >= 1 &&
+    tokens.every((token) => genericTokens.has(token)) &&
+    tokens.some((token) => token.startsWith("ROČN") || token.startsWith("ZAPIS"))
+  );
 }
 
 const SLOVENIAN_DATE_REGEX = /^(\d{2})\.(\d{2})\.(\d{4})$/;
@@ -341,7 +785,7 @@ export function truncateServiceDescription(
   input: string,
   maxLength = 65
 ): string {
-  const normalized = input.replace(/\s+/g, " ").trim().toUpperCase();
+  const normalized = replaceUnderscoresWithSpaces(input).toUpperCase();
   if (normalized.length <= maxLength) return normalized;
   const sliced = normalized.slice(0, maxLength);
   const lastSpace = sliced.lastIndexOf(" ");
@@ -377,13 +821,13 @@ export const DocumentMetadataSchema = z
       .trim()
       .min(1, "Naslovnik / pošiljatelj je obvezen.")
       .max(160)
-      .transform((v) => v.toUpperCase()),
+      .transform((v) => replaceUnderscoresWithSpaces(v).toUpperCase()),
     vrstaStoritve: z
       .string()
       .trim()
       .max(240)
       .default("")
-      .transform((v) => v.toUpperCase()),
+      .transform((v) => replaceUnderscoresWithSpaces(v).toUpperCase()),
     neto: z.number().finite().min(0, "Neto znesek ne more biti negativen.").nullable().default(null),
     ddv: z.number().finite().min(0, "DDV ne more biti negativen.").nullable().default(null),
     bruto: z.number().finite().min(0, "Bruto znesek ne more biti negativen.").nullable().default(null),
@@ -557,8 +1001,12 @@ export function generateDocumentFilename(
   }
   const invoicePart = sanitizeFilenameSegment(rawInvoiceNumber);
 
-  const naslovnikPart = sanitizeFilenameSegment((doc.naslovnik || "").toUpperCase());
-  const storitevPart = sanitizeFilenameSegment((doc.vrstaStoritve || "").toUpperCase());
+  const naslovnikPart = sanitizeFilenameSegment(
+    replaceUnderscoresWithSpaces(doc.naslovnik || "").toUpperCase()
+  );
+  const storitevPart = sanitizeFilenameSegment(
+    replaceUnderscoresWithSpaces(doc.vrstaStoritve || "").toUpperCase()
+  );
 
   const amountPart = formatAmountForFilename(doc.bruto);
   const amountWithCurrency = `${amountPart} EUR`;
@@ -673,13 +1121,13 @@ export type UncertainFieldName = (typeof UNCERTAIN_FIELD_NAMES)[number];
  * Tolerantna Zod shema za validacijo surovega AI odgovora pred pretvorbo v obrazec.
  */
 export const AiRawExtractionSchema = z.object({
-  datumPrejema: z.string().nullable().optional(),
+  datumPrejema: z.string().max(200).nullable().optional(),
   vrstaDokumenta: z.enum(VRSTE_DOKUMENTOV).nullable().optional(),
-  podjetje: z.string().nullable().optional(),
-  stInterneFakture: z.string().nullable().optional(),
-  stDobaviteljeveFakture: z.string().nullable().optional(),
-  naslovnik: z.string().nullable().optional(),
-  vrstaStoritve: z.string().nullable().optional(),
+  podjetje: z.string().max(200).nullable().optional(),
+  stInterneFakture: z.string().max(200).nullable().optional(),
+  stDobaviteljeveFakture: z.string().max(200).nullable().optional(),
+  naslovnik: z.string().max(200).nullable().optional(),
+  vrstaStoritve: z.string().max(200).nullable().optional(),
   neto: z.number().finite().nullable().optional(),
   ddv: z.number().finite().nullable().optional(),
   bruto: z.number().finite().nullable().optional(),
@@ -687,7 +1135,7 @@ export const AiRawExtractionSchema = z.object({
   zalozenaSredstva: z.enum(ZALOZENA_VALUES).nullable().optional(),
   hasHandwriting: z.boolean().nullable().optional(),
   handwritingNote: z.string().trim().max(400).nullable().optional(),
-  uncertainFields: z.array(z.string()).nullable().optional(),
+  uncertainFields: z.array(z.string().max(60)).max(20).nullable().optional(),
 });
 
 export type AiRawExtraction = z.infer<typeof AiRawExtractionSchema>;
@@ -695,7 +1143,8 @@ export type AiRawExtraction = z.infer<typeof AiRawExtractionSchema>;
 export const ExportExcelRequestSchema = z.object({
   documents: z
     .array(DocumentMetadataSchema)
-    .min(1, "Za izvoz v Excel izberite vsaj en potrjen dokument."),
+    .min(1, "Za izvoz v Excel izberite vsaj en potrjen dokument.")
+    .max(500, "Največje število dokumentov na en izvoz je 500."),
   filenameTemplate: z.string().trim().max(240).optional(),
   filenameCaseStyle: z.enum(FILENAME_CASE_STYLES).optional(),
 });
@@ -707,7 +1156,8 @@ export const ExportZipManifestItemSchema = z.object({
 
 export const ExportZipManifestSchema = z
   .array(ExportZipManifestItemSchema)
-  .min(1, "Za izvoz v ZIP arhiv izberite vsaj en dokument.");
+  .min(1, "Za izvoz v ZIP arhiv izberite vsaj en dokument.")
+  .max(500, "Največje število dokumentov na en izvoz je 500.");
 
 /**
  * Tolerantnejša shema za prenos vseh pregledanih datotek z Delovne mize v ZIP arhivu
@@ -753,12 +1203,14 @@ export const ExportZipDraftManifestItemSchema = z.object({
 
 export const ExportZipDraftManifestSchema = z
   .array(ExportZipDraftManifestItemSchema)
-  .min(1, "Za izvoz v ZIP arhiv izberite vsaj en dokument.");
+  .min(1, "Za izvoz v ZIP arhiv izberite vsaj en dokument.")
+  .max(500, "Največje število dokumentov na en izvoz je 500.");
 
 export const ExportZipJsonRequestSchema = z.object({
   documentIds: z
     .array(z.string().trim().min(1))
     .min(1, "Za izvoz v ZIP arhiv izberite vsaj en dokument.")
+    .max(500, "Največje število dokumentov na en izvoz je 500.")
     .optional(),
   batchDate: z.string().trim().optional(),
   filenameTemplate: z.string().trim().max(240).optional(),

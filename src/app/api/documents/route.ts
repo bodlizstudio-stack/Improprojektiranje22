@@ -46,11 +46,9 @@ export async function GET(request: NextRequest) {
   try {
     const { documents, nextId } = await listLocalDocuments();
     return NextResponse.json({ documents, nextId });
-  } catch (err) {
-    const reason =
-      err instanceof Error && err.message ? err.message : "neznana napaka";
+  } catch {
     return NextResponse.json(
-      { error: `Branje lokalne evidence ni uspelo (${reason}).` },
+      { error: "Branje lokalne evidence ni uspelo." },
       { status: 500 }
     );
   }
@@ -126,7 +124,10 @@ export async function POST(request: NextRequest) {
 
   const buffer = Buffer.from(await fileEntry.arrayBuffer());
   const fileCheck = validateUploadedDocumentBuffer(buffer, fileEntry.name);
-  if (!fileCheck.valid) {
+  if (
+    !fileCheck.valid ||
+    (fileCheck.isPdf && !fileCheck.isEmpty && !fileCheck.hasValidPdfHeader)
+  ) {
     return NextResponse.json(
       { error: fileCheck.error ?? "Datoteka ni dovoljena." },
       { status: 400 }
@@ -207,12 +208,10 @@ export async function POST(request: NextRequest) {
       },
       warnings,
     });
-  } catch (err) {
-    const reason =
-      err instanceof Error && err.message ? err.message : "neznana napaka";
+  } catch {
     return NextResponse.json(
       {
-        error: `Shranjevanje v lokalno evidenco ni uspelo (${reason}).`,
+        error: "Shranjevanje v lokalno evidenco ni uspelo.",
         localArchiveRelPath: savedLocalRelPath,
         warnings,
       },
