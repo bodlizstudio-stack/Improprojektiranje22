@@ -40,6 +40,9 @@ export function BatchDateBar() {
     setLinkedExcelError,
     importExistingExcel,
     clearLinkedExcel,
+    appendingToLinkedExcel,
+    appendConfirmedRowsToLinkedExcel,
+    confirmedDocuments,
     filenameRule,
     storageMode,
     resetFilenameRule,
@@ -173,6 +176,7 @@ export function BatchDateBar() {
           {/* 2. Uvoz obstoječega Excela */}
           <div className="flex items-center gap-1.5">
             {linkedExcel ? (
+              <>
               <div className="inline-flex items-center gap-1.5 rounded-md border border-emerald-200/80 bg-emerald-50/70 px-2 py-1 text-[11px] font-medium text-emerald-800 dark:border-emerald-900/60 dark:bg-emerald-950/35 dark:text-emerald-300">
                 <FileSpreadsheet className="h-3.5 w-3.5 shrink-0" />
                 <span className="max-w-[180px] truncate" title={linkedExcel.fileName}>
@@ -201,6 +205,23 @@ export function BatchDateBar() {
                   <X className="h-3 w-3" />
                 </button>
               </div>
+              <button
+                type="button"
+                disabled={
+                  appendingToLinkedExcel || confirmedDocuments.length === 0
+                }
+                onClick={() => void appendConfirmedRowsToLinkedExcel()}
+                title="Dopiše potrjene vrstice na konec naloženega Excela in ga prenese"
+                className="inline-flex items-center gap-1.5 rounded-md bg-[#0F766E] px-2.5 py-1 text-[11px] font-semibold text-white transition-colors hover:bg-[#0D625B] disabled:cursor-not-allowed disabled:opacity-45 dark:bg-[#14B8A6] dark:text-[#09090B] dark:hover:bg-[#2DD4BF]"
+              >
+                {appendingToLinkedExcel ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <FileSpreadsheet className="h-3.5 w-3.5" />
+                )}
+                <span>Dodaj podatke v obstoječi Excel</span>
+              </button>
+              </>
             ) : (
               <button
                 type="button"

@@ -29,7 +29,7 @@ const SAMPLE_PREVIEW_DOC = {
   neto: 650,
   ddv: 143,
   podjetje: "INPRO GROUP D.O.O.",
-  sifraPodjetja: "2",
+  sifraPodjetja: "6",
   datumPrejema: "12.11.2026",
   datumA: "2026-11-12",
   mesecObracuna: "1.11.2026",

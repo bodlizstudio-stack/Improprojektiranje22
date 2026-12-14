@@ -8,8 +8,11 @@ import {
   type AllowedGeminiModel,
 } from "@/lib/ai/types";
 import {
+  appendEmailSuffixIfNeeded,
+  classifyEmailDocumentType,
   CompanyOptionSchema,
   DEFAULT_COMPANIES,
+  MAIN_COMPANY_CODE,
   migrateCompaniesRegistry,
   type CompanyOption,
 } from "@/lib/schemas/document";
@@ -105,7 +108,7 @@ export async function POST(request: NextRequest) {
   }
 
   const defaultCompany =
-    companies.find((c) => c.code === "2") ?? companies[0];
+    companies.find((c) => c.code === MAIN_COMPANY_CODE) ?? companies[0];
 
   const maxMb = getMaxUploadMb();
   const maxBytes = maxMb * 1024 * 1024;
@@ -161,7 +164,7 @@ export async function POST(request: NextRequest) {
         mesecObracuna: "",
         vrstaDokumenta: "POŠTA",
         podjetje: defaultCompany?.name ?? "INPRO GROUP D.O.O.",
-        sifraPodjetja: defaultCompany?.code ?? "2",
+        sifraPodjetja: defaultCompany?.code ?? MAIN_COMPANY_CODE,
         stInterneFakture: "",
         stDobaviteljeveFakture: "",
         naslovnik: "",
@@ -228,7 +231,7 @@ export async function POST(request: NextRequest) {
           mesecObracuna: "",
           vrstaDokumenta: "POŠTA",
           podjetje: defaultCompany?.name ?? "INPRO GROUP D.O.O.",
-          sifraPodjetja: defaultCompany?.code ?? "2",
+          sifraPodjetja: defaultCompany?.code ?? MAIN_COMPANY_CODE,
           stInterneFakture: "",
           stDobaviteljeveFakture: "",
           naslovnik: "",
@@ -303,6 +306,27 @@ export async function POST(request: NextRequest) {
       getMimeTypeForFileName(fileEntry.name),
       true
     );
+
+    const emailType = classifyEmailDocumentType(
+      extraction.fields.vrstaDokumenta,
+      fileEntry.name,
+      extractedText
+    );
+    if (emailType && emailType !== extraction.fields.vrstaDokumenta) {
+      extraction.fields.vrstaDokumenta = emailType;
+    }
+    if (
+      emailType &&
+      (extraction.fields.vrstaDokumenta === "POŠTA" ||
+        extraction.fields.vrstaDokumenta === "DOPIS")
+    ) {
+      extraction.fields.vrstaStoritve = appendEmailSuffixIfNeeded(
+        extraction.fields.vrstaDokumenta,
+        extraction.fields.vrstaStoritve,
+        true,
+        65
+      );
+    }
 
     const warnings = [...extraction.warnings];
     if (

@@ -28,6 +28,8 @@ import {
   computeDatumA,
   computeMesecObracuna,
   DEFAULT_COMPANIES,
+  MAIN_COMPANY_CODE,
+  remapLegacyCompanyAssignment,
   DEFAULT_FILENAME_RULE,
   deriveDateFields,
   DocumentMetadataSchema,
@@ -260,6 +262,12 @@ interface DocumentStoreContextValue {
   setLinkedExcelError: (msg: string | null) => void;
   importExistingExcel: (file: File) => Promise<number | null>;
   clearLinkedExcel: () => void;
+  appendingToLinkedExcel: boolean;
+  appendConfirmedRowsToLinkedExcel: () => Promise<{
+    ok: boolean;
+    error?: string;
+    count?: number;
+  }>;
   batchReceiptDateIso: string;
   batchReceiptDateSlovenian: string;
   useUniformBatchDate: boolean;
@@ -409,6 +417,7 @@ export function DocumentStoreProvider({
   const [linkedExcel, setLinkedExcel] = useState<LinkedExcelState | null>(null);
   const [linkingExcel, setLinkingExcel] = useState<boolean>(false);
   const [linkedExcelError, setLinkedExcelError] = useState<string | null>(null);
+  const [appendingToLinkedExcel, setAppendingToLinkedExcel] = useState(false);
   const [batchReceiptDateIso, setBatchReceiptDateIsoState] = useState<string>(
     () => getTodayIsoDate()
   );
@@ -534,6 +543,31 @@ export function DocumentStoreProvider({
           migrateWorkspaceQueueSpeed(parsed);
         setQueueSpeed(resolvedSpeed);
         queueSpeedRef.current = resolvedSpeed;
+        if (companiesMigrated) {
+          setAllDocuments((prev) =>
+            prev.map((doc) => {
+              const remapped = remapLegacyCompanyAssignment(
+                doc.metadata.podjetje,
+                doc.metadata.sifraPodjetja,
+                nextCompanies
+              );
+              if (
+                remapped.podjetje === doc.metadata.podjetje &&
+                remapped.sifraPodjetja === doc.metadata.sifraPodjetja
+              ) {
+                return doc;
+              }
+              return {
+                ...doc,
+                metadata: {
+                  ...doc.metadata,
+                  podjetje: remapped.podjetje,
+                  sifraPodjetja: remapped.sifraPodjetja,
+                },
+              };
+            })
+          );
+        }
         if (companiesMigrated || speedMigrated) {
           try {
             localStorage.setItem(
@@ -1140,6 +1174,84 @@ export function DocumentStoreProvider({
     setLinkedExcelError(null);
   }, []);
 
+  const appendConfirmedRowsToLinkedExcel = useCallback(async (): Promise<{
+    ok: boolean;
+    error?: string;
+    count?: number;
+  }> => {
+    const excel = linkedExcel;
+    if (!excel) {
+      return {
+        ok: false,
+        error: "Najprej naložite obstoječi Excel (.xlsx).",
+      };
+    }
+
+    const confirmed = allDocumentsRef.current.filter(
+      (doc) => doc.status === "confirmed"
+    );
+    if (confirmed.length === 0) {
+      return {
+        ok: false,
+        error: "Ni potrjenih dokumentov za dodajanje v Excel.",
+      };
+    }
+
+    setAppendingToLinkedExcel(true);
+    setLinkedExcelError(null);
+    try {
+      const formData = new FormData();
+      formData.append("file", excel.file);
+      formData.append(
+        "documents",
+        JSON.stringify(confirmed.map((doc) => doc.metadata))
+      );
+      const filenameOptions = getActiveFilenameOptions(filenameRuleRef.current);
+      if (filenameOptions?.customTemplate) {
+        formData.append("filenameTemplate", filenameOptions.customTemplate);
+        if (filenameOptions.caseStyle) {
+          formData.append("filenameCaseStyle", filenameOptions.caseStyle);
+        }
+      }
+
+      const response = await fetch("/api/export-excel", {
+        method: "POST",
+        body: formData,
+      });
+      if (!response.ok) {
+        const err = (await response.json().catch(() => ({}))) as {
+          error?: string;
+        };
+        throw new Error(err.error || "Dodajanje v obstoječi Excel ni uspelo.");
+      }
+
+      const blob = await response.blob();
+      const today = new Date().toISOString().slice(0, 10);
+      const disposition = response.headers.get("content-disposition") || "";
+      const filenameMatch = /filename="([^"]+)"/i.exec(disposition);
+      const filename =
+        filenameMatch?.[1] || `INPRO_GROUP_evidenca_posodobljeno_${today}.xlsx`;
+      const url = URL.createObjectURL(blob);
+      const anchor = document.createElement("a");
+      anchor.href = url;
+      anchor.download = filename;
+      document.body.appendChild(anchor);
+      anchor.click();
+      anchor.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+      return { ok: true, count: confirmed.length };
+    } catch (err) {
+      const message =
+        err instanceof Error
+          ? err.message
+          : "Napaka pri dodajanju v obstoječi Excel.";
+      setLinkedExcelError(message);
+      return { ok: false, error: message };
+    } finally {
+      setAppendingToLinkedExcel(false);
+    }
+  }, [linkedExcel]);
+
   const importExistingExcel = useCallback(
     async (file: File): Promise<number | null> => {
       setLinkedExcelError(null);
@@ -1220,10 +1332,10 @@ export function DocumentStoreProvider({
           // Ignore storage errors
         }
 
+        let renumbered: WorkspaceDocument[] | null = null;
         setAllDocuments((prev) => {
           let seq = nextId;
           const mapped = prev.map((doc) => {
-            if (doc.archivedOffDesk || doc.status === "confirmed") return doc;
             const assigned = seq;
             seq += 1;
             return {
@@ -1235,8 +1347,13 @@ export function DocumentStoreProvider({
             };
           });
           nextIdRef.current = seq;
+          persistedNextIdRef.current = Math.max(persistedNextIdRef.current, seq);
+          renumbered = mapped;
           return mapped;
         });
+        if (renumbered) {
+          syncBrowserLedger(renumbered, nextIdRef.current);
+        }
 
         return nextId;
       } catch (err) {
@@ -1250,7 +1367,7 @@ export function DocumentStoreProvider({
         setLinkingExcel(false);
       }
     },
-    [companies]
+    [companies, syncBrowserLedger]
   );
 
   const syncQueueProgress = useCallback((active: boolean) => {
@@ -1769,7 +1886,10 @@ export function DocumentStoreProvider({
         getTodaySlovenianDate();
       const initialDates = deriveDateFields(batchDateSl);
       const defaultCompany =
-        companies.find((c) => c.code === "2") ??
+        companies.find((c) => c.code === MAIN_COMPANY_CODE) ??
+        companies.find(
+          (c) => c.name.toUpperCase() === "INPRO GROUP D.O.O."
+        ) ??
         companies[0] ??
         DEFAULT_COMPANIES[0]!;
 
@@ -3358,6 +3478,8 @@ export function DocumentStoreProvider({
       setLinkedExcelError,
       importExistingExcel,
       clearLinkedExcel,
+      appendingToLinkedExcel,
+      appendConfirmedRowsToLinkedExcel,
       batchReceiptDateIso,
       batchReceiptDateSlovenian,
       useUniformBatchDate,
@@ -3415,6 +3537,8 @@ export function DocumentStoreProvider({
       linkedExcelError,
       importExistingExcel,
       clearLinkedExcel,
+      appendingToLinkedExcel,
+      appendConfirmedRowsToLinkedExcel,
       batchReceiptDateIso,
       batchReceiptDateSlovenian,
       useUniformBatchDate,

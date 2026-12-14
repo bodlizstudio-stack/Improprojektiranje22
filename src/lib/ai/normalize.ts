@@ -4,18 +4,18 @@ import {
   cleanRecipientLegalForm,
   computeMesecObracuna,
   deduplicateServiceDescription,
+  classifyEmailDocumentType,
   DEFAULT_COMPANIES,
+  DESIGN_COMPANY_CODE,
   findSuspiciousYearInDescription,
   formatSuspiciousYearWarning,
   GENERIC_HANDWRITING_DESCRIPTION_WARNING,
   getTodaySlovenianDate,
-  hasEmailAddressHeaders,
   isEmailDocumentContext,
   isGenericHandwritingDescription,
-  isInternalInproEmailContext,
   isInvoiceType,
-  isLikelyInternalEmailRecipient,
   isOwnCompanyName,
+  MAIN_COMPANY_CODE,
   isValidSlovenianDate,
   normalizeDatesInDescription,
   OWN_COMPANY_RECIPIENT_WARNING,
@@ -86,7 +86,10 @@ export function normalizeRawExtractionToResult(
 ): ExtractionResult {
   const pool = companies.length > 0 ? companies : DEFAULT_COMPANIES;
   const fallbackCompany =
-    pool.find((c) => c.code === "2") ?? pool[0] ?? DEFAULT_COMPANIES[0]!;
+    pool.find((c) => c.code === MAIN_COMPANY_CODE) ??
+    pool[0] ??
+    DEFAULT_COMPANIES[0]!;
+  const designCompany = pool.find((c) => c.code === DESIGN_COMPANY_CODE);
 
   const rawNaslovnikUpper = (raw.naslovnik ?? "").trim().toUpperCase();
   const naslovnik = cleanRecipientLegalForm(rawNaslovnikUpper);
@@ -97,22 +100,16 @@ export function normalizeRawExtractionToResult(
   const detectedEmail =
     Boolean(context?.isEmail) ||
     isEmailDocumentContext(context?.fileName, context?.sourceText);
-  const internalEmailByHeaders = isInternalInproEmailContext(
-    context?.sourceText
-  );
-  const hasHeaders = hasEmailAddressHeaders(context?.sourceText);
-  const allowAiInternalDopis =
-    !hasHeaders &&
-    raw.vrstaDokumenta === "DOPIS" &&
-    isLikelyInternalEmailRecipient(rawNaslovnikUpper, naslovnik, pool);
-  const isInternalEmail =
-    detectedEmail && (internalEmailByHeaders || allowAiInternalDopis);
+  const classifiedEmailType = detectedEmail
+    ? classifyEmailDocumentType(
+        raw.vrstaDokumenta,
+        context?.fileName,
+        context?.sourceText
+      )
+    : null;
 
-  const vrstaDokumenta: VrstaDokumenta = detectedEmail
-    ? isInternalEmail
-      ? "DOPIS"
-      : "POŠTA"
-    : (raw.vrstaDokumenta ?? "POŠTA");
+  const vrstaDokumenta: VrstaDokumenta =
+    classifiedEmailType ?? raw.vrstaDokumenta ?? "POŠTA";
   const dedupedDescription = deduplicateServiceDescription(
     raw.vrstaStoritve ?? "",
     naslovnik
@@ -137,17 +134,8 @@ export function normalizeRawExtractionToResult(
     );
 
   let matchedCompany = normalizeCompany(raw.podjetje, pool);
-  if (isInproFzco && (!matchedCompany || matchedCompany.code === "2")) {
-    const fzcoCompany = pool.find((c) => c.code === "3");
-    if (fzcoCompany) {
-      matchedCompany = fzcoCompany;
-    }
-  }
-  if (isBoatOrMalin && (!matchedCompany || matchedCompany.code === "2")) {
-    const inovativno = pool.find((c) => c.code === "4");
-    if (inovativno) {
-      matchedCompany = inovativno;
-    }
+  if ((isInproFzco || isBoatOrMalin) && designCompany) {
+    matchedCompany = designCompany;
   }
   const company = matchedCompany ?? fallbackCompany;
 

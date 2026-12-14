@@ -274,7 +274,7 @@ async function run() {
   });
   assert.equal(res1.fields.vrstaDokumenta, "P_RAČUN");
   assert.equal(res1.fields.podjetje, "INPRO GROUP D.O.O.");
-  assert.equal(res1.fields.sifraPodjetja, "2");
+  assert.equal(res1.fields.sifraPodjetja, "6");
   assert.equal(res1.fields.stDobaviteljeveFakture, "412/3");
   assert.equal(res1.fields.naslovnik, "GEO-MERITVE GEODETSKE STORITVE");
   assert.equal(res1.fields.neto, 650);
@@ -288,8 +288,8 @@ async function run() {
     companies: DEFAULT_COMPANIES,
   });
   assert.equal(res2.fields.vrstaDokumenta, "DOPIS");
-  assert.equal(res2.fields.podjetje, "INOVATIVNO PROJEKTIRANJE 22");
-  assert.equal(res2.fields.sifraPodjetja, "4");
+  assert.equal(res2.fields.podjetje, "INPRO 22 DESIGN");
+  assert.equal(res2.fields.sifraPodjetja, "1");
 
   const res3 = extractWithMockAdapter({
     text: extractedTexts[2]!,
@@ -646,8 +646,8 @@ async function run() {
     "Gemini",
     true
   );
-  assert.equal(boatNorm.fields.podjetje, "INOVATIVNO PROJEKTIRANJE 22");
-  assert.equal(boatNorm.fields.sifraPodjetja, "4");
+  assert.equal(boatNorm.fields.podjetje, "INPRO 22 DESIGN");
+  assert.equal(boatNorm.fields.sifraPodjetja, "1");
   assert.equal(boatNorm.fields.stInterneFakture, "3937-0100-10");
 
   const predracunNorm = normalizeRawExtractionToResult(
@@ -872,8 +872,8 @@ async function run() {
 
   // 16. Preverjanje šifranta INPRO GROUP D.O.O., vzdevkov in samodejne migracije predpomnilnika
   console.log("16. Preverjanje šifranta INPRO GROUP D.O.O. in migracije...");
-  const defaultMainCompany = DEFAULT_COMPANIES.find((c) => c.code === "2");
-  assert.ok(defaultMainCompany, "Privzeti šifrant mora vsebovati šifro 2");
+  const defaultMainCompany = DEFAULT_COMPANIES.find((c) => c.code === "6");
+  assert.ok(defaultMainCompany, "Privzeti šifrant mora vsebovati šifro 6");
   assert.equal(defaultMainCompany.name, "INPRO GROUP D.O.O.");
   for (const expectedAlias of [
     "INPRO GROUP",
@@ -885,17 +885,19 @@ async function run() {
   ]) {
     assert.ok(
       defaultMainCompany.aliases.includes(expectedAlias),
-      `Šifra 2 mora vsebovati vzdevek ${expectedAlias}`
+      `Šifra 6 mora vsebovati vzdevek ${expectedAlias}`
     );
   }
   assert.equal(
-    DEFAULT_COMPANIES.find((c) => c.code === "4")?.name,
-    "INOVATIVNO PROJEKTIRANJE 22"
+    DEFAULT_COMPANIES.find((c) => c.code === "1")?.name,
+    "INPRO 22 DESIGN"
   );
   assert.equal(
     DEFAULT_COMPANIES.find((c) => c.code === "5")?.name,
     "INOVATIVNO PROJEKTIRANJE 22, SLO"
   );
+  assert.equal(DEFAULT_COMPANIES.find((c) => c.code === "4"), undefined);
+  assert.equal(DEFAULT_COMPANIES.find((c) => c.code === "2"), undefined);
 
   for (const legacyLabel of ["INPRO 22 D.O.O.", "INPRO 22"]) {
     const mappedLegacy = normalizeRawExtractionToResult(
@@ -913,7 +915,7 @@ async function run() {
       true
     );
     assert.equal(mappedLegacy.fields.podjetje, "INPRO GROUP D.O.O.");
-    assert.equal(mappedLegacy.fields.sifraPodjetja, "2");
+    assert.equal(mappedLegacy.fields.sifraPodjetja, "6");
   }
 
   const mappedSlo = normalizeRawExtractionToResult(
@@ -951,23 +953,28 @@ async function run() {
   ];
   const migratedFirst = migrateCompaniesRegistry(legacySavedCompanies);
   assert.equal(migratedFirst.migrated, true);
-  assert.equal(migratedFirst.companies.length, 4);
-  assert.equal(migratedFirst.companies[0]?.code, "2");
+  assert.equal(migratedFirst.companies.length, 3);
+  assert.equal(migratedFirst.companies[0]?.code, "6");
   assert.equal(migratedFirst.companies[0]?.name, "INPRO GROUP D.O.O.");
   assert.ok(migratedFirst.companies[0]?.aliases.includes("INPRO 22 D.O.O."));
   assert.ok(migratedFirst.companies[0]?.aliases.includes("PROJEKTIVA 26 D.O.O."));
-  assert.equal(migratedFirst.companies[1]?.code, "3");
-  assert.equal(
-    migratedFirst.companies[1]?.name,
-    "INPRO 22 INNOVATIVE DESIGN FZCO"
+  assert.equal(migratedFirst.companies[1]?.code, "1");
+  assert.equal(migratedFirst.companies[1]?.name, "INPRO 22 DESIGN");
+  assert.ok(
+    migratedFirst.companies[1]?.aliases.includes("INOVATIVNO PROJEKTIRANJE 22")
   );
-  assert.equal(migratedFirst.companies[2]?.code, "4");
-  assert.equal(migratedFirst.companies[2]?.name, "INOVATIVNO PROJEKTIRANJE 22");
-  assert.equal(migratedFirst.companies[3]?.code, "5");
+  assert.ok(
+    migratedFirst.companies[1]?.aliases.includes(
+      "INPRO 22 INNOVATIVE DESIGN FZCO"
+    )
+  );
+  assert.equal(migratedFirst.companies[2]?.code, "5");
   assert.equal(
-    migratedFirst.companies[3]?.name,
+    migratedFirst.companies[2]?.name,
     "INOVATIVNO PROJEKTIRANJE 22, SLO"
   );
+  assert.notEqual(migratedFirst.companies[2]?.code, "6");
+  assert.notEqual(migratedFirst.companies[2]?.code, "1");
 
   const migratedSecond = migrateCompaniesRegistry(migratedFirst.companies);
   assert.equal(migratedSecond.migrated, false);
@@ -1543,10 +1550,10 @@ async function run() {
     true,
     { fileName: "Dopolnitev.eml" }
   );
-  assert.equal(normEml.fields.vrstaDokumenta, "POŠTA");
+  assert.equal(normEml.fields.vrstaDokumenta, "DOPIS");
   assert.equal(normEml.fields.vrstaStoritve, "DOPOLNITEV VLOGE, EMAIL");
 
-  // Izpis Gmaila s predlogom DOPIS se mora samodejno spremeniti v POŠTA z ', EMAIL'
+  // Izpis Gmaila brez glave pošiljatelja, ki ga AI označi kot DOPIS, ostane uradni izhodni DOPIS
   const normGmailDopis = normalizeRawExtractionToResult(
     {
       datumPrejema: "16.11.2026",
@@ -1561,7 +1568,7 @@ async function run() {
     true,
     { fileName: "Gmail - Dopolnitev vloge UE Domžale.pdf" }
   );
-  assert.equal(normGmailDopis.fields.vrstaDokumenta, "POŠTA");
+  assert.equal(normGmailDopis.fields.vrstaDokumenta, "DOPIS");
   assert.equal(
     normGmailDopis.fields.vrstaStoritve,
     "DOPOLNITEV VLOGE UE DOMŽALE, EMAIL"
@@ -1786,7 +1793,7 @@ async function run() {
   assert.ok(filenameWithUnderscoreCleaned.includes("_P_RAČUN_"));
   assert.ok(filenameWithUnderscoreCleaned.includes("_HIŠA VIC_OBNOVA FASADE LJ_"));
 
-  // 23.3 ČOLN -> samodejna šifra 4 (INOVATIVNO PROJEKTIRANJE 22)
+  // 23.3 ČOLN -> samodejna šifra 1 (INPRO 22 DESIGN)
   const normColn = normalizeRawExtractionToResult(
     {
       datumPrejema: "16.11.2026",
@@ -1800,8 +1807,8 @@ async function run() {
     "Gemini",
     true
   );
-  assert.equal(normColn.fields.sifraPodjetja, "4");
-  assert.equal(normColn.fields.podjetje, "INOVATIVNO PROJEKTIRANJE 22");
+  assert.equal(normColn.fields.sifraPodjetja, "1");
+  assert.equal(normColn.fields.podjetje, "INPRO 22 DESIGN");
 
   // 23.4 Širina stolpca G >= 22 tudi pri dopisu v obstoječ uvožen delovni zvezek
   const narrowImportWb = new ExcelJS.Workbook();
@@ -2089,23 +2096,27 @@ async function run() {
   assert.equal(readBackZero.byteLength, 0);
 
   console.log(
-    "27. Preverjanje šifre 3 (INPRO 22 INNOVATIVE DESIGN FZCO), AI prepoznave in migracije..."
+    "27. Preverjanje šifre 1 (INPRO 22 DESIGN / FZCO), AI prepoznave in migracije..."
   );
   assert.deepEqual(
     DEFAULT_COMPANIES.map((c) => c.code),
-    ["2", "3", "4", "5"]
+    ["6", "1", "5"]
   );
-  const fzcoDefault = DEFAULT_COMPANIES.find((c) => c.code === "3");
+  const fzcoDefault = DEFAULT_COMPANIES.find((c) => c.code === "1");
   assert.ok(fzcoDefault);
-  assert.equal(fzcoDefault.name, "INPRO 22 INNOVATIVE DESIGN FZCO");
-  assert.deepEqual(fzcoDefault.aliases, [
+  assert.equal(fzcoDefault.name, "INPRO 22 DESIGN");
+  for (const alias of [
+    "INPRO 22 INNOVATIVE DESIGN FZCO",
     "INPRO 22 INNOVATIVE DESIGN",
     "INPRO22 INNOVATIVE DESIGN FZCO",
     "ENPRO22 INNOVATIVE DESIGN FZCO",
     "INNOVATIVE DESIGN FZCO",
     "INPRO 22 FZCO",
     "INPRO FZCO",
-  ]);
+    "INOVATIVNO PROJEKTIRANJE 22",
+  ]) {
+    assert.ok(fzcoDefault.aliases.includes(alias), alias);
+  }
 
   // Prepoznava vseh vzdevkov in besedila za šifro 3
   for (const variant of [
@@ -2133,8 +2144,8 @@ async function run() {
       "Gemini",
       true
     );
-    assert.equal(normVariant.fields.podjetje, "INPRO 22 INNOVATIVE DESIGN FZCO");
-    assert.equal(normVariant.fields.sifraPodjetja, "3");
+    assert.equal(normVariant.fields.podjetje, "INPRO 22 DESIGN");
+    assert.equal(normVariant.fields.sifraPodjetja, "1");
   }
 
   // Samodejna prepoznava iz besedila ("INPRO ... FZCO"), tudi če AI vrne šifro 2
@@ -2158,11 +2169,8 @@ async function run() {
       sourceText: "Customer: INPRO 22 INNOVATIVE DESIGN FZCO, Dubai Silicon Oasis",
     }
   );
-  assert.equal(
-    normFromContextText.fields.podjetje,
-    "INPRO 22 INNOVATIVE DESIGN FZCO"
-  );
-  assert.equal(normFromContextText.fields.sifraPodjetja, "3");
+  assert.equal(normFromContextText.fields.podjetje, "INPRO 22 DESIGN");
+  assert.equal(normFromContextText.fields.sifraPodjetja, "1");
 
   // Zaščita pred vpisom lastnega podjetja šifre 3 v polje naslovnik
   assert.equal(isOwnCompanyName("INPRO 22 INNOVATIVE DESIGN FZCO"), true);
@@ -2210,14 +2218,16 @@ async function run() {
   assert.equal(migratedCustom.migrated, true);
   assert.deepEqual(
     migratedCustom.companies.map((c) => c.code),
-    ["2", "3", "4", "9"]
+    ["6", "1", "9"]
   );
-  assert.equal(migratedCustom.companies[3]?.name, "MOJE PODJETJE D.O.O.");
+  assert.equal(migratedCustom.companies[2]?.name, "MOJE PODJETJE D.O.O.");
   const migratedCustomAgain = migrateCompaniesRegistry(migratedCustom.companies);
   assert.equal(migratedCustomAgain.migrated, false);
 
   assert.ok(promptText.includes("INPRO 22 INNOVATIVE DESIGN FZCO"));
-  assert.ok(promptText.includes("[šifra 3]"));
+  assert.ok(promptText.includes("INPRO 22 DESIGN"));
+  assert.ok(promptText.includes("[šifra 1]"));
+  assert.ok(promptText.includes("[šifra 6]"));
 
   console.log(
     "28. Preverjanje internih e-mailov (INPRO GROUP -> INPRO GROUP = DOPIS) in datumov DD.MM.LLLL v opisih..."
@@ -2311,7 +2321,7 @@ async function run() {
     "NAČRT DELA ZA 03.12.2026, EMAIL"
   );
 
-  // 28.d Zunanji e-mail z napačno oznako DOPIS se pretvori v POŠTA + ', EMAIL'
+  // 28.d E-pošta, ki jo pošlje INPRO (tudi zunanji stranki), je DOPIS + ', EMAIL'
   const externalEmailText = [
     "From: Luka Povhe <luka@inpro-projektiranje.com>",
     "To: UE Domžale <referat@ue-domzale.si>",
@@ -2335,11 +2345,37 @@ async function run() {
       sourceText: externalEmailText,
     }
   );
-  assert.equal(normExternalEmail.fields.vrstaDokumenta, "POŠTA");
+  assert.equal(normExternalEmail.fields.vrstaDokumenta, "DOPIS");
   assert.equal(
     normExternalEmail.fields.vrstaStoritve,
     "DOPOLNITEV VLOGE 03.12.2026, EMAIL"
   );
+
+  const incomingEmailText = [
+    "From: UE Domžale <referat@ue-domzale.si>",
+    "To: Luka Povhe <luka@inpro-projektiranje.com>",
+    "Subject: Poziv k dopolnitvi",
+  ].join("\n");
+  const normIncomingEmail = normalizeRawExtractionToResult(
+    {
+      datumPrejema: "03.12.2026",
+      vrstaDokumenta: "DOPIS",
+      podjetje: "INPRO GROUP D.O.O.",
+      naslovnik: "UE DOMŽALE",
+      vrstaStoritve: "POZIV K DOPOLNITVI 3.12.2026",
+    },
+    DEFAULT_COMPANIES,
+    "gemini",
+    "Gemini",
+    true,
+    {
+      fileName: "Gmail - Poziv.pdf",
+      sourceText: incomingEmailText,
+    }
+  );
+  assert.equal(normIncomingEmail.fields.vrstaDokumenta, "POŠTA");
+  assert.ok(normIncomingEmail.fields.vrstaStoritve.endsWith(", EMAIL"));
+  assert.equal(normIncomingEmail.fields.sifraPodjetja, "6");
 
   // 29. Varnostni testi (Excel Formula Injection, bela lista + magic-bytes, Zip Bomb, Zod meje, getClientIp)
   console.log("29. Preverjanje varnostnih zaščit (Excel, Upload Allowlist, Zip Bomb, Zod, IP)...");

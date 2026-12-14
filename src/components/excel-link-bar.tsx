@@ -26,6 +26,9 @@ export function ExcelLinkBar({
     setLinkedExcelError,
     importExistingExcel,
     clearLinkedExcel,
+    appendingToLinkedExcel,
+    appendConfirmedRowsToLinkedExcel,
+    confirmedDocuments,
   } = useDocumentStore();
 
   const inputRef = useRef<HTMLInputElement | null>(null);
@@ -74,6 +77,22 @@ export function ExcelLinkBar({
                 : "Naloži obstoječi Excel (.xlsx)"}
             </span>
           </button>
+
+          {linkedExcel && (
+            <button
+              type="button"
+              disabled={appendingToLinkedExcel || confirmedDocuments.length === 0}
+              onClick={() => void appendConfirmedRowsToLinkedExcel()}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-[#0F766E] px-3 py-1.5 text-xs font-semibold text-white transition-colors hover:bg-[#0D625B] disabled:cursor-not-allowed disabled:opacity-50 dark:bg-[#14B8A6] dark:text-[#09090B] dark:hover:bg-[#2DD4BF]"
+            >
+              {appendingToLinkedExcel ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <FileSpreadsheet className="h-3.5 w-3.5" />
+              )}
+              Dodaj podatke v obstoječi Excel
+            </button>
+          )}
 
           {linkedExcel && (
             <button
@@ -165,6 +184,22 @@ export function ExcelLinkBar({
                 : "Naloži obstoječi Excel (.xlsx)"}
             </span>
           </button>
+
+          {linkedExcel && (
+            <button
+              type="button"
+              disabled={appendingToLinkedExcel || confirmedDocuments.length === 0}
+              onClick={() => void appendConfirmedRowsToLinkedExcel()}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-[#0F766E] px-3 py-2 text-xs font-semibold text-white shadow-sm transition-colors hover:bg-[#0D625B] disabled:cursor-not-allowed disabled:opacity-50 dark:bg-[#14B8A6] dark:text-[#09090B] dark:hover:bg-[#2DD4BF]"
+            >
+              {appendingToLinkedExcel ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <FileSpreadsheet className="h-3.5 w-3.5" />
+              )}
+              <span>Dodaj podatke v obstoječi Excel</span>
+            </button>
+          )}
 
           {linkedExcel && (
             <button

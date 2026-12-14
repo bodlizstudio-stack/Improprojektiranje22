@@ -724,7 +724,7 @@ export function MetadataEditor() {
             >
               {companies.map((c) => (
                 <option key={c.code} value={c.name}>
-                  {c.name}
+                  {c.code} — {c.name}
                 </option>
               ))}
             </select>

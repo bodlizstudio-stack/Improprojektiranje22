@@ -63,6 +63,8 @@ export function LedgerView() {
     confirmedDocuments,
     companies,
     linkedExcel,
+    appendingToLinkedExcel,
+    appendConfirmedRowsToLinkedExcel,
     filenameRule,
     storageMode,
     selectDocument,
@@ -446,16 +448,28 @@ export function LedgerView() {
         <div className="flex flex-wrap items-center gap-2.5">
           <button
             type="button"
-            disabled={filtered.length === 0 || exportingExcel}
-            onClick={handleExportExcel}
+            disabled={
+              exportingExcel ||
+              appendingToLinkedExcel ||
+              (linkedExcel
+                ? confirmedDocuments.length === 0
+                : filtered.length === 0)
+            }
+            onClick={() => {
+              if (linkedExcel) {
+                void appendConfirmedRowsToLinkedExcel();
+                return;
+              }
+              void handleExportExcel();
+            }}
             className="inline-flex items-center gap-2 rounded-lg bg-[#0F766E] px-4 py-2.5 text-xs font-semibold text-white shadow-sm transition-colors hover:bg-[#0D625B] disabled:cursor-not-allowed disabled:opacity-50 dark:bg-[#14B8A6] dark:text-[#09090B] dark:hover:bg-[#2DD4BF]"
           >
             <FileSpreadsheet className="h-4 w-4" />
             <span>
-              {exportingExcel
+              {exportingExcel || appendingToLinkedExcel
                 ? "Pripravljam Excel..."
                 : linkedExcel
-                ? "Izvozi posodobljen Excel (.xlsx)"
+                ? "Dodaj podatke v obstoječi Excel"
                 : "Izvozi v Excel (.xlsx)"}
             </span>
           </button>

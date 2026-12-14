@@ -27,9 +27,12 @@ export const CompanyOptionSchema = z.object({
   aliases: z.array(z.string().trim().max(120)).default([]),
 });
 
+export const MAIN_COMPANY_CODE = "6";
+export const DESIGN_COMPANY_CODE = "1";
+
 export const DEFAULT_COMPANIES: CompanyOption[] = [
   {
-    code: "2",
+    code: MAIN_COMPANY_CODE,
     name: "INPRO GROUP D.O.O.",
     aliases: [
       "INPRO GROUP",
@@ -41,21 +44,19 @@ export const DEFAULT_COMPANIES: CompanyOption[] = [
     ],
   },
   {
-    code: "3",
-    name: "INPRO 22 INNOVATIVE DESIGN FZCO",
+    code: DESIGN_COMPANY_CODE,
+    name: "INPRO 22 DESIGN",
     aliases: [
+      "INPRO 22 INNOVATIVE DESIGN FZCO",
       "INPRO 22 INNOVATIVE DESIGN",
       "INPRO22 INNOVATIVE DESIGN FZCO",
       "ENPRO22 INNOVATIVE DESIGN FZCO",
       "INNOVATIVE DESIGN FZCO",
       "INPRO 22 FZCO",
       "INPRO FZCO",
+      "INOVATIVNO PROJEKTIRANJE 22",
+      "PROJEKTIVA STUDIO 26",
     ],
-  },
-  {
-    code: "4",
-    name: "INOVATIVNO PROJEKTIRANJE 22",
-    aliases: ["PROJEKTIVA STUDIO 26"],
   },
   {
     code: "5",
@@ -64,18 +65,89 @@ export const DEFAULT_COMPANIES: CompanyOption[] = [
   },
 ];
 
-const LEGACY_CODE_2_NAMES = new Set([
+const LEGACY_MAIN_CODES = new Set(["2", "6"]);
+const LEGACY_MAIN_NAMES = new Set([
+  "INPRO GROUP D.O.O.",
+  "INPRO GROUP DOO",
+  "INPRO GROUP",
   "INPRO 22 D.O.O.",
   "INPRO 22 D.O.O",
   "INPRO 22",
   "INPRO 22 DOO",
+  "PROJEKTIVA 26 D.O.O.",
 ]);
+
+const LEGACY_DESIGN_NAMES = new Set([
+  "INPRO 22 DESIGN",
+  "INPRO 22 INNOVATIVE DESIGN FZCO",
+  "INPRO 22 INNOVATIVE DESIGN",
+  "INPRO22 INNOVATIVE DESIGN FZCO",
+  "ENPRO22 INNOVATIVE DESIGN FZCO",
+  "INNOVATIVE DESIGN FZCO",
+  "INPRO 22 FZCO",
+  "INPRO FZCO",
+  "INOVATIVNO PROJEKTIRANJE 22",
+  "PROJEKTIVA STUDIO 26",
+]);
+
+function mergeCompanyAliases(canonicalName: string, lists: string[][]): string[] {
+  const seenUpper = new Set<string>([canonicalName.trim().toUpperCase()]);
+  const merged: string[] = [];
+  for (const list of lists) {
+    for (const candidate of list) {
+      const trimmed = candidate.trim();
+      const upper = trimmed.toUpperCase();
+      if (!trimmed || seenUpper.has(upper)) continue;
+      seenUpper.add(upper);
+      merged.push(trimmed);
+    }
+  }
+  return merged;
+}
+
+function isLegacyMainCompany(company: CompanyOption): boolean {
+  const code = company.code.trim();
+  const name = company.name.trim().toUpperCase();
+  if (!LEGACY_MAIN_CODES.has(code)) return false;
+  return LEGACY_MAIN_NAMES.has(name);
+}
+
+function isLegacyDesignCompany(company: CompanyOption): boolean {
+  const code = company.code.trim();
+  const name = company.name.trim().toUpperCase();
+  if (code === "5") return false;
+  if (code === "3") return true;
+  if (code === "1" || code === "4") {
+    return LEGACY_DESIGN_NAMES.has(name);
+  }
+  return false;
+}
+
+function companiesRegistryEqual(
+  left: CompanyOption[],
+  right: CompanyOption[]
+): boolean {
+  if (left.length !== right.length) return false;
+  return left.every((company, index) => {
+    const other = right[index];
+    if (!other) return false;
+    if (company.code !== other.code || company.name !== other.name) return false;
+    if ((company.aliases?.length ?? 0) !== (other.aliases?.length ?? 0)) {
+      return false;
+    }
+    return (company.aliases ?? []).every(
+      (alias, aliasIndex) => alias === (other.aliases?.[aliasIndex] ?? "")
+    );
+  });
+}
 
 /**
  * Samodejno posodobi shranjeni šifrant podjetij:
- * - posodobi šifro "2" iz starega naziva INPRO 22 D.O.O. v INPRO GROUP D.O.O. z vzdevki,
- * - doda manjkajočo šifro "3" (INPRO 22 INNOVATIVE DESIGN FZCO), če ta še ne obstaja,
- *   ne da bi brisal druga uporabniška podjetja.
+ * - šifro "2" (INPRO GROUP D.O.O. / stari INPRO 22) preslika v šifro "6",
+ * - šifri "3" (FZCO) in "4" (INOVATIVNO PROJEKTIRANJE 22) združi v šifro "1"
+ *   (INPRO 22 DESIGN),
+ * - šifro "5" pusti ločeno, da se ne zlije s šifro "6" ali "1",
+ * - druga uporabniška podjetja ohrani.
  */
 export function migrateCompaniesRegistry(
   companies: CompanyOption[]
@@ -84,77 +156,89 @@ export function migrateCompaniesRegistry(
     return { companies: DEFAULT_COMPANIES, migrated: true };
   }
 
-  const defaultCode2 =
-    DEFAULT_COMPANIES.find((c) => c.code === "2") ?? DEFAULT_COMPANIES[0]!;
-  let migrated = false;
+  const defaultMain =
+    DEFAULT_COMPANIES.find((c) => c.code === MAIN_COMPANY_CODE) ??
+    DEFAULT_COMPANIES[0]!;
+  const defaultDesign =
+    DEFAULT_COMPANIES.find((c) => c.code === DESIGN_COMPANY_CODE) ??
+    DEFAULT_COMPANIES[1]!;
 
-  const nextCompanies = companies.map((company) => {
-    if (company.code.trim() !== "2") {
-      return company;
-    }
+  const mainSources = companies.filter(isLegacyMainCompany);
+  const designSources = companies.filter(isLegacyDesignCompany);
+  const consumed = new Set<CompanyOption>([...mainSources, ...designSources]);
+  const others = companies.filter((company) => !consumed.has(company));
 
-    const upperName = company.name.trim().toUpperCase();
-    const isLegacyName = LEGACY_CODE_2_NAMES.has(upperName);
-    const isCurrentName = upperName === defaultCode2.name.toUpperCase();
-    if (!isLegacyName && !isCurrentName) {
-      return company;
-    }
+  const mainEntry: CompanyOption = {
+    code: defaultMain.code,
+    name: defaultMain.name,
+    aliases: mergeCompanyAliases(defaultMain.name, [
+      defaultMain.aliases,
+      mainSources.map((company) => company.name),
+      mainSources.flatMap((company) =>
+        Array.isArray(company.aliases) ? company.aliases : []
+      ),
+    ]),
+  };
 
-    const seenUpper = new Set<string>([defaultCode2.name.toUpperCase()]);
-    const mergedAliases: string[] = [];
-    for (const candidate of [
-      ...defaultCode2.aliases,
-      ...(Array.isArray(company.aliases) ? company.aliases : []),
-    ]) {
-      const trimmed = candidate.trim();
-      const upper = trimmed.toUpperCase();
-      if (!trimmed || seenUpper.has(upper)) continue;
-      seenUpper.add(upper);
-      mergedAliases.push(trimmed);
-    }
+  const designEntry: CompanyOption = {
+    code: defaultDesign.code,
+    name: defaultDesign.name,
+    aliases: mergeCompanyAliases(defaultDesign.name, [
+      defaultDesign.aliases,
+      designSources.map((company) => company.name),
+      designSources.flatMap((company) =>
+        Array.isArray(company.aliases) ? company.aliases : []
+      ),
+    ]),
+  };
 
-    const aliasesChanged =
-      mergedAliases.length !== (company.aliases?.length ?? 0) ||
-      mergedAliases.some(
-        (alias, idx) => alias !== (company.aliases?.[idx] ?? "")
-      );
+  const nextCompanies = [mainEntry, designEntry, ...others];
+  const migrated = !companiesRegistryEqual(companies, nextCompanies);
+  return { companies: nextCompanies, migrated };
+}
 
-    if (isLegacyName || company.name !== defaultCode2.name || aliasesChanged) {
-      migrated = true;
-      return {
-        ...company,
-        code: "2",
-        name: defaultCode2.name,
-        aliases: mergedAliases,
-      };
-    }
+/**
+ * Stare šifre 2/3/4 na že shranjenih dokumentih uskladi z novim šifrantom.
+ */
+export function remapLegacyCompanyAssignment(
+  podjetje: string,
+  sifra: string,
+  companies: CompanyOption[] = DEFAULT_COMPANIES
+): { podjetje: string; sifraPodjetja: string } {
+  const code = sifra.trim();
+  const name = podjetje.trim();
+  const upper = name.toUpperCase();
+  const main = companies.find((c) => c.code === MAIN_COMPANY_CODE);
+  const design = companies.find((c) => c.code === DESIGN_COMPANY_CODE);
 
-    return company;
-  });
+  const matchesTerms = (terms: string[]) =>
+    terms.some((term) => term.trim().toUpperCase() === upper);
 
-  const hasCode3 = nextCompanies.some((c) => c.code.trim() === "3");
-  if (!hasCode3) {
-    const defaultCode3 = DEFAULT_COMPANIES.find((c) => c.code === "3");
-    if (defaultCode3) {
-      const entry3: CompanyOption = {
-        code: defaultCode3.code,
-        name: defaultCode3.name,
-        aliases: [...defaultCode3.aliases],
-      };
-      const idx2 = nextCompanies.findIndex((c) => c.code.trim() === "2");
-      const idx4 = nextCompanies.findIndex((c) => c.code.trim() === "4");
-      if (idx2 >= 0) {
-        nextCompanies.splice(idx2 + 1, 0, entry3);
-      } else if (idx4 >= 0) {
-        nextCompanies.splice(idx4, 0, entry3);
-      } else {
-        nextCompanies.push(entry3);
-      }
-      migrated = true;
+  if (
+    main &&
+    (code === "2" || code === MAIN_COMPANY_CODE) &&
+    matchesTerms([main.name, ...main.aliases, "INPRO GROUP D.O.O."])
+  ) {
+    return { podjetje: main.name, sifraPodjetja: main.code };
+  }
+
+  if (design && (code === "3" || code === "4" || code === DESIGN_COMPANY_CODE)) {
+    const designTerms = [design.name, ...design.aliases];
+    if (
+      matchesTerms(designTerms) ||
+      code === "3" ||
+      (code === "4" && upper === "INOVATIVNO PROJEKTIRANJE 22")
+    ) {
+      return { podjetje: design.name, sifraPodjetja: design.code };
     }
   }
 
-  return { companies: nextCompanies, migrated };
+  const byName = companies.find((c) => c.name.toUpperCase() === upper);
+  if (byName) {
+    return { podjetje: byName.name, sifraPodjetja: byName.code };
+  }
+
+  return { podjetje: name, sifraPodjetja: code || sifra };
 }
 
 export const OWN_COMPANY_RECIPIENT_WARNING =
@@ -424,6 +508,57 @@ export function isInternalInproEmailContext(sourceText?: string): boolean {
     isEmailHeaderPartyInternal(fromMatch[1]) &&
     isEmailHeaderPartyInternal(toMatch[1])
   );
+}
+
+const INPRO_SENDER_NAME_REGEX =
+  /\b(?:INPRO\s+GROUP|INPRO\s*22|INPRO\s+PROJEKTIRANJE|INOVATIVNO\s+PROJEKTIRANJE)\b/i;
+
+/**
+ * Pošiljatelj (`Od:` / `From:`) je INPRO: naziv podjetja, domena e-pošte
+ * ali znan sodelavec (tudi manj formalna interna pošta).
+ */
+export function isInproEmailSender(headerValue: string | null | undefined): boolean {
+  const value = (headerValue ?? "").trim();
+  if (!value) return false;
+
+  const emailAddresses =
+    value.match(/[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/gi) ?? [];
+  if (emailAddresses.some((addr) => INTERNAL_INPRO_EMAIL_DOMAIN_REGEX.test(addr))) {
+    return true;
+  }
+  if (isOwnCompanyName(value, DEFAULT_COMPANIES)) return true;
+  if (INPRO_SENDER_NAME_REGEX.test(value)) return true;
+
+  const upper = value.toUpperCase();
+  for (const name of INTERNAL_INPRO_PERSON_NAMES) {
+    if (name.length >= 4 && upper.includes(name)) return true;
+  }
+  return false;
+}
+
+export function extractEmailFromHeader(sourceText?: string): string | null {
+  const match = /^(?:From|Od)\s*:\s*(.+)$/im.exec(sourceText ?? "");
+  const value = match?.[1]?.trim();
+  return value || null;
+}
+
+/**
+ * E-pošta, ki jo pošlje INPRO (tudi sebi ali sodelavcem), je DOPIS.
+ * Prejeta pošta zunanjega pošiljatelja ostane POŠTA.
+ * Brez glave pošiljatelja se uradni izhodni dopis (oznaka DOPIS) ohrani.
+ */
+export function classifyEmailDocumentType(
+  rawVrsta: VrstaDokumenta | null | undefined,
+  fileName?: string,
+  sourceText?: string
+): VrstaDokumenta | null {
+  if (!isEmailDocumentContext(fileName, sourceText)) return null;
+  const fromHeader = extractEmailFromHeader(sourceText);
+  if (fromHeader) {
+    return isInproEmailSender(fromHeader) ? "DOPIS" : "POŠTA";
+  }
+  if (rawVrsta === "DOPIS") return "DOPIS";
+  return "POŠTA";
 }
 
 /**
@@ -1173,7 +1308,7 @@ export const ExportZipDraftDocumentSchema = z.object({
   mesecObracuna: z.string().trim().default(""),
   vrstaDokumenta: z.enum(VRSTE_DOKUMENTOV).default("POŠTA"),
   podjetje: z.string().trim().max(120).default("INPRO GROUP D.O.O."),
-  sifraPodjetja: z.string().trim().max(16).default("2"),
+  sifraPodjetja: z.string().trim().max(16).default(MAIN_COMPANY_CODE),
   stInterneFakture: z.string().trim().max(80).default(""),
   stDobaviteljeveFakture: z.string().trim().max(80).default(""),
   naslovnik: z

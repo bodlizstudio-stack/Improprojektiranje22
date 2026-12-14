@@ -272,8 +272,12 @@ export function SettingsModal({
           )}
 
           <div>
-            <p className="mb-2 text-xs font-medium text-slate-700 dark:text-zinc-300">
+            <p className="mb-1 text-xs font-medium text-slate-700 dark:text-zinc-300">
               Šifrant podjetij
+            </p>
+            <p className="mb-2 text-[11px] text-slate-500 dark:text-zinc-400">
+              Privzeto: šifra 6 = INPRO GROUP D.O.O., šifra 1 = INPRO 22 DESIGN
+              (design, FZCO, čoln, privez, Hotel Malin). Šifra 5 ostane ločena.
             </p>
             <div className="max-h-48 space-y-1.5 overflow-y-auto pr-1">
               {draftCompanies.map((company) => (

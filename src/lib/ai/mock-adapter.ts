@@ -1,7 +1,8 @@
 import {
   DEFAULT_COMPANIES,
+  extractEmailFromHeader,
   isEmailDocumentContext,
-  isInternalInproEmailContext,
+  isInproEmailSender,
   isValidSlovenianDate,
   type AiRawExtraction,
   type CompanyOption,
@@ -75,7 +76,11 @@ function detectDocumentType(
   matchedCompany: CompanyOption | null
 ): VrstaDokumenta {
   if (isEmailDocumentContext(fileName, text)) {
-    return isInternalInproEmailContext(text) ? "DOPIS" : "POŠTA";
+    const fromHeader = extractEmailFromHeader(text);
+    if (fromHeader) {
+      return isInproEmailSender(fromHeader) ? "DOPIS" : "POŠTA";
+    }
+    return "POŠTA";
   }
 
   const combined = `${fileName}\n${text}`.toUpperCase();
