@@ -6,6 +6,7 @@ import {
   FILENAME_CASE_STYLES,
   getTodaySlovenianDate,
   isValidSlovenianDate,
+  normalizeCurrencyCode,
   type FilenameCaseStyle,
   type FilenameRenderOptions,
 } from "@/lib/schemas/document";
@@ -129,6 +130,7 @@ async function buildArchiveZipResponse({
         neto: record.neto,
         ddv: record.ddv,
         bruto: record.bruto,
+        valuta: normalizeCurrencyCode(record.valuta),
         placano: record.placano,
         zalozenaSredstva: record.zalozenaSredstva,
         fileExtension: record.fileExtension,

@@ -15,13 +15,17 @@ import {
   GENERIC_HANDWRITING_DESCRIPTION_WARNING,
   generateDocumentFilename,
   getActiveFilenameOptions,
+  getCurrencySymbol,
   isGenericHandwritingDescription,
   isInvoiceType,
   isOwnCompanyName,
   isValidSlovenianDate,
+  normalizeCurrencyCode,
   OWN_COMPANY_RECIPIENT_WARNING,
+  VALUTE_DOKUMENTOV,
   VRSTE_DOKUMENTOV,
   type DocumentMetadata,
+  type ValutaDokumenta,
   type VrstaDokumenta,
 } from "@/lib/schemas/document";
 
@@ -61,6 +65,8 @@ export function EditDocumentModal({
   if (!doc || !draft) return null;
 
   const isInvoice = isInvoiceType(draft.vrstaDokumenta);
+  const currencyCode = normalizeCurrencyCode(draft.valuta);
+  const currencySymbol = getCurrencySymbol(currencyCode);
   const mathCheck = checkInvoiceMath(draft.neto, draft.ddv, draft.bruto);
   const dateValid = isValidSlovenianDate(draft.datumPrejema);
   const naslovnikIsOwnCompany = isOwnCompanyName(draft.naslovnik, companies);
@@ -194,7 +200,7 @@ export function EditDocumentModal({
             <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-200/90 bg-amber-50/70 p-2.5 text-[11px] text-amber-900 dark:border-amber-800/60 dark:bg-amber-950/35 dark:text-amber-200">
               <span className="inline-flex items-center gap-1.5">
                 <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-amber-600 dark:text-amber-400" />
-                Neto + DDV ({mathCheck.expectedBruto?.toFixed(2)} €) se ne ujema z bruto zneskom.
+                Neto + DDV ({mathCheck.expectedBruto?.toFixed(2)} {currencySymbol}) se ne ujema z bruto zneskom.
               </span>
               {draft.neto !== null && draft.ddv !== null && (
                 <button
@@ -207,7 +213,7 @@ export function EditDocumentModal({
                   className="inline-flex items-center gap-1 rounded bg-amber-200/80 px-2 py-0.5 text-[10px] font-semibold text-amber-950 hover:bg-amber-300 dark:bg-amber-800/60 dark:text-amber-100"
                 >
                   <Calculator className="h-3 w-3" />
-                  Nastavi bruto na {(draft.neto + draft.ddv).toFixed(2)} €
+                  Nastavi bruto na {(draft.neto + draft.ddv).toFixed(2)} {currencySymbol}
                 </button>
               )}
             </div>
@@ -411,13 +417,13 @@ export function EditDocumentModal({
             />
           </div>
 
-          <div className="grid grid-cols-3 gap-2.5">
+          <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-[1fr_1fr_1fr_5.5rem]">
             <div>
               <label
                 htmlFor="modal-doc-neto"
                 className="text-[11px] font-medium text-slate-500 dark:text-zinc-400"
               >
-                Neto (€)
+                Neto ({currencySymbol})
               </label>
               <input
                 id="modal-doc-neto"
@@ -438,7 +444,7 @@ export function EditDocumentModal({
                 htmlFor="modal-doc-ddv"
                 className="text-[11px] font-medium text-slate-500 dark:text-zinc-400"
               >
-                DDV (€)
+                DDV ({currencySymbol})
               </label>
               <input
                 id="modal-doc-ddv"
@@ -459,7 +465,7 @@ export function EditDocumentModal({
                 htmlFor="modal-doc-bruto"
                 className="text-[11px] font-medium text-slate-500 dark:text-zinc-400"
               >
-                Bruto (€)
+                Bruto ({currencySymbol})
               </label>
               <input
                 id="modal-doc-bruto"
@@ -473,6 +479,29 @@ export function EditDocumentModal({
                 }
                 className={`${inputBase} font-mono font-semibold`}
               />
+            </div>
+
+            <div>
+              <label
+                htmlFor="modal-doc-valuta"
+                className="text-[11px] font-medium text-slate-500 dark:text-zinc-400"
+              >
+                Valuta
+              </label>
+              <select
+                id="modal-doc-valuta"
+                value={currencyCode}
+                onChange={(e) =>
+                  patchDraft({ valuta: e.target.value as ValutaDokumenta })
+                }
+                className={`${inputBase} font-mono font-semibold`}
+              >
+                {VALUTE_DOKUMENTOV.map((valuta) => (
+                  <option key={valuta} value={valuta}>
+                    {valuta} ({getCurrencySymbol(valuta)})
+                  </option>
+                ))}
+              </select>
             </div>
           </div>
 

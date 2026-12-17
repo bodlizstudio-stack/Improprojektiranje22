@@ -161,6 +161,7 @@ export async function PATCH(
     neto: patchObj.neto !== undefined ? patchObj.neto : existing.neto,
     ddv: patchObj.ddv !== undefined ? patchObj.ddv : existing.ddv,
     bruto: patchObj.bruto !== undefined ? patchObj.bruto : existing.bruto,
+    valuta: patchObj.valuta ?? existing.valuta ?? "EUR",
     placano: patchObj.placano ?? existing.placano,
     zalozenaSredstva:
       patchObj.zalozenaSredstva ?? existing.zalozenaSredstva,
@@ -245,6 +246,7 @@ export async function PATCH(
     neto: validMeta.neto,
     ddv: validMeta.ddv,
     bruto: validMeta.bruto,
+    valuta: validMeta.valuta,
     placano: validMeta.placano,
     zalozenaSredstva: validMeta.zalozenaSredstva,
     fileExtension: validMeta.fileExtension || current.fileExtension,

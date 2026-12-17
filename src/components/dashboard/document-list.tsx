@@ -8,6 +8,7 @@ import {
   useDocumentStore,
   type DocumentStatus,
 } from "@/context/document-store";
+import { formatCurrencyAmount } from "@/lib/schemas/document";
 import { extractSafeFileExtension } from "@/lib/security/pdf-validator";
 
 const STATUS_DOT: Record<
@@ -203,7 +204,10 @@ export function DocumentList() {
                   </p>
                   {doc.metadata.bruto !== null && (
                     <span className="shrink-0 font-mono text-[11px] font-medium text-[#0F172A] dark:text-zinc-200">
-                      {doc.metadata.bruto.toFixed(2).replace(".", ",")} €
+                      {formatCurrencyAmount(
+                        doc.metadata.bruto,
+                        doc.metadata.valuta
+                      )}
                     </span>
                   )}
                 </div>

@@ -29,7 +29,11 @@ import {
   buildDocumentRowValues,
   buildExcelWorkbook,
   ensureExcelColumnWidths,
+  EXCEL_EUR_NUM_FMT,
+  EXCEL_USD_NUM_FMT,
+  resolveAmountNumFmt,
   sanitizeExcelCellText,
+  styleDataRow,
 } from "../src/lib/excel-export";
 import { extractWithMockAdapter } from "../src/lib/ai/mock-adapter";
 import { parseNamingRuleLocally } from "../src/lib/ai/naming-rule";
@@ -47,6 +51,7 @@ import {
   DEFAULT_COMPANIES,
   DEFAULT_FILENAME_RULE,
   deriveDateFields,
+  detectCurrencyFromText,
   DocumentMetadataSchema,
   ExportExcelRequestSchema,
   ExportZipDraftManifestSchema,
@@ -54,6 +59,7 @@ import {
   ExportZipManifestSchema,
   findSuspiciousYearInDescription,
   formatAmountForFilename,
+  formatCurrencyAmount,
   formatSuspiciousYearWarning,
   GENERIC_HANDWRITING_DESCRIPTION_WARNING,
   generateDocumentFilename,
@@ -63,6 +69,7 @@ import {
   isoDateToSlovenianDate,
   isOwnCompanyName,
   migrateCompaniesRegistry,
+  normalizeCurrencyCode,
   normalizeDatesInDescription,
   OWN_COMPANY_RECIPIENT_WARNING,
   sanitizeFilenameSegment,
@@ -444,6 +451,7 @@ async function run() {
           neto: 650,
           ddv: 143,
           bruto: 793,
+          valuta: "EUR",
           placano: "",
           zalozenaSredstva: "",
         },
@@ -799,6 +807,7 @@ async function run() {
           neto: null,
           ddv: null,
           bruto: null,
+          valuta: "EUR",
           placano: "",
           zalozenaSredstva: "",
         },
@@ -826,6 +835,7 @@ async function run() {
           neto: null,
           ddv: null,
           bruto: null,
+          valuta: "EUR",
           placano: "",
           zalozenaSredstva: "",
         },
@@ -1676,6 +1686,7 @@ async function run() {
       neto: 100,
       ddv: 22,
       bruto: 122,
+      valuta: "EUR",
       placano: "",
       zalozenaSredstva: "",
       fileExtension: ".pdf",
@@ -1695,6 +1706,7 @@ async function run() {
       neto: null,
       ddv: null,
       bruto: null,
+      valuta: "EUR",
       placano: "",
       zalozenaSredstva: "",
       fileExtension: ".pdf",
@@ -1844,6 +1856,7 @@ async function run() {
       neto: 100,
       ddv: 22,
       bruto: 122,
+      valuta: "EUR",
       placano: "",
       zalozenaSredstva: "",
       fileExtension: ".dxf",
@@ -2407,6 +2420,7 @@ async function run() {
     neto: 100,
     ddv: 22,
     bruto: 122,
+    valuta: "EUR",
     placano: "",
     zalozenaSredstva: "",
   });
@@ -2608,6 +2622,274 @@ async function run() {
     emptyEmlOut.warning,
     "E-poštno sporočilo (.eml) ne vsebuje berljivega besedila."
   );
+
+  // 30. Podpora za zneske v dolarjih ($ / USD) poleg EUR (AI, model, preimenovanje, Excel)
+  console.log("30. Preverjanje podpore za valuto USD ($ / USD) in privzeto EUR...");
+
+  // 30.a Prompt vsebuje navodilo za prepoznavo valute USD/EUR
+  assert.ok(promptText.includes('"valuta": "EUR | USD"'));
+  assert.ok(promptText.includes("USD"));
+  assert.ok(promptText.includes("US$"));
+
+  // 30.b Normalizacija kode valute in zaznava iz besedila
+  assert.equal(normalizeCurrencyCode("USD"), "USD");
+  assert.equal(normalizeCurrencyCode("$"), "USD");
+  assert.equal(normalizeCurrencyCode("US$"), "USD");
+  assert.equal(normalizeCurrencyCode("usd"), "USD");
+  assert.equal(normalizeCurrencyCode("EUR"), "EUR");
+  assert.equal(normalizeCurrencyCode("€"), "EUR");
+  assert.equal(normalizeCurrencyCode(undefined), "EUR");
+  assert.equal(normalizeCurrencyCode(null), "EUR");
+  assert.equal(normalizeCurrencyCode(""), "EUR");
+  assert.equal(formatCurrencyAmount(1250.5, "USD"), "1250,50 $");
+  assert.equal(formatCurrencyAmount(1250.5, "EUR"), "1250,50 €");
+  assert.equal(detectCurrencyFromText("Invoice Total: $1,250.50 USD"), "USD");
+  assert.equal(detectCurrencyFromText("Skupaj za plačilo: 793,00 EUR"), "EUR");
+  assert.equal(detectCurrencyFromText("Brez oznake valute 100,00"), null);
+
+  // 30.c AI ekstrakcija + normalizacija USD in privzeto EUR brez izgube natančnosti
+  const usdRaw = AiRawExtractionSchema.parse({
+    datumPrejema: "15.12.2026",
+    vrstaDokumenta: "P_RAČUN",
+    podjetje: "INPRO GROUP D.O.O.",
+    stDobaviteljeveFakture: "INV-US-4401",
+    naslovnik: "OPENAI LLC",
+    vrstaStoritve: "API UPORABA",
+    neto: 1000.25,
+    ddv: 250.25,
+    bruto: 1250.5,
+    valuta: "$",
+  });
+  const usdNormalized = normalizeRawExtractionToResult(
+    usdRaw,
+    DEFAULT_COMPANIES,
+    "gemini",
+    "Gemini",
+    true
+  );
+  assert.equal(usdNormalized.fields.valuta, "USD");
+  assert.equal(usdNormalized.fields.neto, 1000.25);
+  assert.equal(usdNormalized.fields.ddv, 250.25);
+  assert.equal(usdNormalized.fields.bruto, 1250.5);
+  assert.equal(usdNormalized.warnings.length, 0);
+
+  // Če AI izpusti valuto, v besedilu pa je izrecno USD / $, fallback zazna USD
+  const usdFallbackNorm = normalizeRawExtractionToResult(
+    AiRawExtractionSchema.parse({
+      datumPrejema: "15.12.2026",
+      vrstaDokumenta: "P_RAČUN",
+      podjetje: "INPRO GROUP D.O.O.",
+      stDobaviteljeveFakture: "INV-US-4402",
+      naslovnik: "VERCEL INC",
+      vrstaStoritve: "GOSTOVANJE",
+      neto: 20,
+      ddv: 0,
+      bruto: 20,
+    }),
+    DEFAULT_COMPANIES,
+    "gemini",
+    "Gemini",
+    true,
+    { sourceText: "VERCEL INC\nInvoice #INV-US-4402\nAmount Due: $20.00 USD\nDate: 15.12.2026" }
+  );
+  assert.equal(usdFallbackNorm.fields.valuta, "USD");
+
+  // Če AI eksplicitno vrne EUR, ostane EUR
+  const eurDefaultNorm = normalizeRawExtractionToResult(
+    AiRawExtractionSchema.parse({
+      datumPrejema: "15.12.2026",
+      vrstaDokumenta: "P_RAČUN",
+      podjetje: "INPRO GROUP D.O.O.",
+      stDobaviteljeveFakture: "R-12",
+      naslovnik: "ROLTEK",
+      vrstaStoritve: "",
+      neto: 100,
+      ddv: 22,
+      bruto: 122,
+    }),
+    DEFAULT_COMPANIES,
+    "gemini",
+    "Gemini",
+    true
+  );
+  assert.equal(eurDefaultNorm.fields.valuta, "EUR");
+
+  // Opozorilo pri neskladju zneskov za USD prikaže simbol $
+  const usdMismatchNorm = normalizeRawExtractionToResult(
+    AiRawExtractionSchema.parse({
+      datumPrejema: "15.12.2026",
+      vrstaDokumenta: "P_RAČUN",
+      podjetje: "INPRO GROUP D.O.O.",
+      stDobaviteljeveFakture: "INV-US-4403",
+      naslovnik: "ACME INC",
+      neto: 100,
+      ddv: 10,
+      bruto: 120,
+      valuta: "US$",
+    }),
+    DEFAULT_COMPANIES,
+    "gemini",
+    "Gemini",
+    true
+  );
+  assert.equal(usdMismatchNorm.fields.valuta, "USD");
+  assert.ok(
+    usdMismatchNorm.warnings.some((w) => w.includes("110.00 $") && w.includes("120.00 $")),
+    `Pričakovano opozorilo s simbolom $, dobljeno: ${usdMismatchNorm.warnings.join(" | ")}`
+  );
+
+  // Mock adapter prepozna USD račun z ameriškim zapisom števil ($1,250.50)
+  const usdMockRes = extractWithMockAdapter({
+    text: [
+      "INVOICE",
+      "Dobavitelj: CLOUD SERVICES INC",
+      "Prejemnik: INPRO GROUP D.O.O.",
+      "Datum: 15.12.2026",
+      "Račun št.: US-9001",
+      "Subtotal: $1,000.50",
+      "Tax: $250.00",
+      "Total: $1,250.50 USD",
+    ].join("\n"),
+    fileName: "invoice_usd.pdf",
+    companies: DEFAULT_COMPANIES,
+  });
+  assert.equal(usdMockRes.fields.vrstaDokumenta, "P_RAČUN");
+  assert.equal(usdMockRes.fields.valuta, "USD");
+  assert.equal(usdMockRes.fields.neto, 1000.5);
+  assert.equal(usdMockRes.fields.ddv, 250);
+  assert.equal(usdMockRes.fields.bruto, 1250.5);
+
+  // 30.d DocumentMetadataSchema privzeto EUR in normalizacija USD
+  const parsedDefaultCurrencyDoc = DocumentMetadataSchema.parse({
+    id: 70900,
+    datumA: "2026-12-15",
+    datumPrejema: "15.12.2026",
+    mesecObracuna: "1.12.2026",
+    vrstaDokumenta: "P_RAČUN",
+    podjetje: "INPRO GROUP D.O.O.",
+    sifraPodjetja: "6",
+    stInterneFakture: "R-700",
+    stDobaviteljeveFakture: "R-700",
+    naslovnik: "ROLTEK",
+    vrstaStoritve: "",
+    neto: 500,
+    ddv: 110,
+    bruto: 610,
+  });
+  assert.equal(parsedDefaultCurrencyDoc.valuta, "EUR");
+
+  const parsedUsdDoc = DocumentMetadataSchema.parse({
+    id: 70901,
+    datumA: "2026-12-15",
+    datumPrejema: "15.12.2026",
+    mesecObracuna: "1.12.2026",
+    vrstaDokumenta: "P_RAČUN",
+    podjetje: "INPRO GROUP D.O.O.",
+    sifraPodjetja: "6",
+    stInterneFakture: "US-2026-15",
+    stDobaviteljeveFakture: "US-2026-15",
+    naslovnik: "ACME CLOUD INC",
+    vrstaStoritve: "LICENCE PROGRAMSKA OPREMA",
+    neto: 1000.25,
+    ddv: 250.25,
+    bruto: 1250.5,
+    valuta: "$",
+  });
+  assert.equal(parsedUsdDoc.valuta, "USD");
+  assert.equal(parsedUsdDoc.neto, 1000.25);
+  assert.equal(parsedUsdDoc.ddv, 250.25);
+  assert.equal(parsedUsdDoc.bruto, 1250.5);
+
+  // 30.e Generiranje imena datoteke za USD vs EUR
+  const usdFilename = generateDocumentFilename(parsedUsdDoc);
+  assert.equal(
+    usdFilename,
+    "70901_P_RAČUN_US-2026-15_ACME CLOUD INC_LICENCE PROGRAMSKA OPREMA_1250,5 USD_INPRO GROUP D.O.O._prejeto dne 15.12.2026.pdf"
+  );
+  const eurFilenameUnchanged = generateDocumentFilename(parsedDefaultCurrencyDoc);
+  assert.equal(
+    eurFilenameUnchanged,
+    "70900_P_RAČUN_R-700_ROLTEK__610 EUR_INPRO GROUP D.O.O._prejeto dne 15.12.2026.pdf"
+  );
+  assert.equal(
+    generateDocumentFilename(parsedUsdDoc, {
+      customTemplate: "{ID}_{ZNESEK_EUR}_{VALUTA}",
+      caseStyle: "as_is",
+    }),
+    "70901_1250,5 USD_USD.pdf"
+  );
+
+  // 30.f Excel izvoz: nov delovni zvezek in dodajanje v obstoječo predlogo (EUR + USD)
+  const mixedCurrencyWb = buildExcelWorkbook([
+    parsedDefaultCurrencyDoc,
+    parsedUsdDoc,
+  ]);
+  const mixedBuf = await mixedCurrencyWb.xlsx.writeBuffer();
+  const readMixedWb = new ExcelJS.Workbook();
+  await readMixedWb.xlsx.load(mixedBuf);
+  const mixedSheet = readMixedWb.getWorksheet("Evidenca dokumentov");
+  assert.ok(mixedSheet);
+
+  const eurExcelRow = mixedSheet.getRow(2);
+  assert.equal(eurExcelRow.getCell(11).value, 500);
+  assert.equal(eurExcelRow.getCell(12).value, 110);
+  assert.equal(eurExcelRow.getCell(13).value, 610);
+  assert.equal(eurExcelRow.getCell(11).numFmt, EXCEL_EUR_NUM_FMT);
+  assert.equal(eurExcelRow.getCell(12).numFmt, EXCEL_EUR_NUM_FMT);
+  assert.equal(eurExcelRow.getCell(13).numFmt, EXCEL_EUR_NUM_FMT);
+  assert.ok(String(eurExcelRow.getCell(17).value).includes("610 EUR"));
+
+  const usdExcelRow = mixedSheet.getRow(3);
+  assert.equal(usdExcelRow.getCell(11).value, 1000.25);
+  assert.equal(usdExcelRow.getCell(12).value, 250.25);
+  assert.equal(usdExcelRow.getCell(13).value, 1250.5);
+  assert.equal(usdExcelRow.getCell(11).numFmt, EXCEL_USD_NUM_FMT);
+  assert.equal(usdExcelRow.getCell(12).numFmt, EXCEL_USD_NUM_FMT);
+  assert.equal(usdExcelRow.getCell(13).numFmt, EXCEL_USD_NUM_FMT);
+  assert.ok(String(usdExcelRow.getCell(17).value).includes("1250,5 USD"));
+
+  // Dodajanje USD vrstice v obstoječo EUR predlogo (vključno s slovenskim Excel formatom [$€-424])
+  assert.equal(resolveAmountNumFmt("USD", "#,##0.00 €"), EXCEL_USD_NUM_FMT);
+  assert.equal(resolveAmountNumFmt("USD", "#,##0.00 [$€-424]"), EXCEL_USD_NUM_FMT);
+  assert.equal(resolveAmountNumFmt("EUR", "#,##0.00 [$€-424]"), "#,##0.00 [$€-424]");
+  assert.equal(resolveAmountNumFmt("EUR", EXCEL_USD_NUM_FMT), EXCEL_EUR_NUM_FMT);
+  assert.equal(resolveAmountNumFmt("USD", "$#,##0.00"), "$#,##0.00");
+
+  const appendTemplateWb = buildExcelWorkbook([parsedDefaultCurrencyDoc]);
+  const appendSheet = appendTemplateWb.getWorksheet("Evidenca dokumentov")!;
+  const eurTemplateRow = appendSheet.getRow(2);
+  const appendedUsdRow = appendSheet.getRow(3);
+  buildDocumentRowValues(parsedUsdDoc).forEach((val, idx) => {
+    appendedUsdRow.getCell(idx + 1).value = val;
+  });
+  styleDataRow(appendedUsdRow, false, false, eurTemplateRow, parsedUsdDoc.valuta);
+  assert.equal(appendedUsdRow.getCell(11).numFmt, EXCEL_USD_NUM_FMT);
+  assert.equal(appendedUsdRow.getCell(12).numFmt, EXCEL_USD_NUM_FMT);
+  assert.equal(appendedUsdRow.getCell(13).numFmt, EXCEL_USD_NUM_FMT);
+
+  // Shranjevanje USD zapisa v lokalno evidenco (evidenca.json)
+  const tmpUsdLedgerPath = path.join(
+    os.tmpdir(),
+    `inpro22-usd-ledger-${Date.now()}.json`
+  );
+  try {
+    await upsertLocalDocument(
+      {
+        metadata: parsedUsdDoc,
+        originalFileName: "acme_usd.pdf",
+        generatedFileName: usdFilename,
+        localArchiveRelPath: `2026/2026-12/15.12.2026/${usdFilename}`,
+        fileSizeBytes: 512,
+      },
+      tmpUsdLedgerPath
+    );
+    const usdListed = await listLocalDocuments(tmpUsdLedgerPath);
+    assert.equal(usdListed.documents.length, 1);
+    assert.equal(usdListed.documents[0]!.valuta, "USD");
+    assert.equal(usdListed.documents[0]!.bruto, 1250.5);
+  } finally {
+    await fs.unlink(tmpUsdLedgerPath).catch(() => {});
+  }
 
   console.log("VSI TESTI OSNOVNE LOGIKE SO USPEŠNO OPRAVLJENI!");
 }

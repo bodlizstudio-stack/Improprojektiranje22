@@ -27,9 +27,11 @@ import {
   type WorkspaceDocument,
 } from "@/context/document-store";
 import {
+  formatCurrencyAmount,
   generateDocumentFilename,
   getActiveFilenameOptions,
   getTodaySlovenianDate,
+  normalizeCurrencyCode,
   VRSTE_DOKUMENTOV,
 } from "@/lib/schemas/document";
 import { getMimeTypeForFileName } from "@/lib/security/pdf-validator";
@@ -40,11 +42,6 @@ import {
 } from "@/lib/zip-builder";
 
 const PAGE_SIZE = 50;
-
-function formatEur(value: number | null): string {
-  if (value === null || !Number.isFinite(value)) return "—";
-  return `${value.toFixed(2).replace(".", ",")} €`;
-}
 
 function triggerBlobDownload(blob: Blob, filename: string) {
   const url = URL.createObjectURL(blob);
@@ -144,11 +141,30 @@ export function LedgerView() {
         d.metadata.vrstaDokumenta === "I_RAČUN"
     ).length;
     const mailCount = filtered.length - invoiceCount;
-    const totalBruto = filtered.reduce(
-      (sum, d) => sum + (d.metadata.bruto ?? 0),
-      0
-    );
-    return { invoiceCount, mailCount, totalBruto };
+    let totalBrutoEur = 0;
+    let totalBrutoUsd = 0;
+    let hasEur = false;
+    let hasUsd = false;
+    for (const d of filtered) {
+      if (d.metadata.bruto === null || !Number.isFinite(d.metadata.bruto)) {
+        continue;
+      }
+      if (normalizeCurrencyCode(d.metadata.valuta) === "USD") {
+        totalBrutoUsd += d.metadata.bruto;
+        hasUsd = true;
+      } else {
+        totalBrutoEur += d.metadata.bruto;
+        hasEur = true;
+      }
+    }
+    return {
+      invoiceCount,
+      mailCount,
+      totalBrutoEur,
+      totalBrutoUsd,
+      hasEur,
+      hasUsd,
+    };
   }, [filtered]);
 
   const totalPages = Math.max(1, Math.ceil(filtered.length / PAGE_SIZE));
@@ -621,9 +637,24 @@ export function LedgerView() {
           <p className="text-[11px] font-medium text-slate-500 dark:text-zinc-400">
             Skupni bruto znesek
           </p>
-          <p className="mt-1 font-mono text-2xl font-bold text-[#0F766E] dark:text-[#2DD4BF]">
-            {formatEur(totals.totalBruto)}
-          </p>
+          {totals.hasUsd && totals.hasEur ? (
+            <div className="mt-1 space-y-0.5 font-mono font-bold text-[#0F766E] dark:text-[#2DD4BF]">
+              <p className="text-lg leading-tight">
+                {formatCurrencyAmount(totals.totalBrutoEur, "EUR")}
+              </p>
+              <p className="text-sm leading-tight opacity-85">
+                {formatCurrencyAmount(totals.totalBrutoUsd, "USD")}
+              </p>
+            </div>
+          ) : totals.hasUsd ? (
+            <p className="mt-1 font-mono text-2xl font-bold text-[#0F766E] dark:text-[#2DD4BF]">
+              {formatCurrencyAmount(totals.totalBrutoUsd, "USD")}
+            </p>
+          ) : (
+            <p className="mt-1 font-mono text-2xl font-bold text-[#0F766E] dark:text-[#2DD4BF]">
+              {formatCurrencyAmount(totals.totalBrutoEur, "EUR")}
+            </p>
+          )}
         </div>
       </div>
 
@@ -767,7 +798,7 @@ export function LedgerView() {
                         {m.vrstaStoritve}
                       </td>
                       <td className="whitespace-nowrap px-3 py-2.5 text-right font-mono font-semibold text-[#0F172A] dark:text-[#FAFAFA]">
-                        {formatEur(m.bruto)}
+                        {formatCurrencyAmount(m.bruto, m.valuta)}
                       </td>
                       <td className="whitespace-nowrap px-3 py-2.5">
                         <button

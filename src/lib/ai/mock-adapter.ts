@@ -1,25 +1,42 @@
 import {
   DEFAULT_COMPANIES,
+  DEFAULT_VALUTA,
+  detectCurrencyFromText,
   extractEmailFromHeader,
   isEmailDocumentContext,
   isInproEmailSender,
   isValidSlovenianDate,
   type AiRawExtraction,
   type CompanyOption,
+  type ValutaDokumenta,
   type VrstaDokumenta,
 } from "@/lib/schemas/document";
 import { normalizeRawExtractionToResult } from "./normalize";
 import type { AiAdapterInput, ExtractionResult } from "./types";
 
-function parseSlovenianNumber(raw: string): number | null {
-  let cleaned = raw.replace(/\s+/g, "").replace(/EUR|€/gi, "").trim();
+function parseDocumentNumber(
+  raw: string,
+  valuta: ValutaDokumenta = DEFAULT_VALUTA
+): number | null {
+  let cleaned = raw
+    .replace(/\s+/g, "")
+    .replace(/EUR|€|US\$|USD|\$/gi, "")
+    .trim();
   if (!cleaned) return null;
 
-  // Če vsebuje tako piko kot vejico (npr. 1.234,56 -> 1234.56)
+  // Če vsebuje tako piko kot vejico (npr. 1.234,56 -> 1234.56 ali 1,234.56 -> 1234.56)
   if (cleaned.includes(".") && cleaned.includes(",")) {
-    cleaned = cleaned.replace(/\./g, "").replace(",", ".");
+    if (cleaned.lastIndexOf(".") > cleaned.lastIndexOf(",")) {
+      cleaned = cleaned.replace(/,/g, "");
+    } else {
+      cleaned = cleaned.replace(/\./g, "").replace(",", ".");
+    }
   } else if (cleaned.includes(",")) {
-    cleaned = cleaned.replace(",", ".");
+    if (valuta === "USD" && /^\d{1,3}(?:,\d{3})+$/.test(cleaned)) {
+      cleaned = cleaned.replace(/,/g, "");
+    } else {
+      cleaned = cleaned.replace(",", ".");
+    }
   }
 
   const num = Number(cleaned);
@@ -92,7 +109,7 @@ function detectDocumentType(
   const isReceivedExplicit =
     /PREJETI\s+RAČUN|PREJETI\s+RACUN|P_RAČUN|DOBAVITELJ/i.test(combined);
   const hasInvoiceWords =
-    /\b(RAČUN|RACUN|FAKTURA|DDV|OSNOVA|ZA\s+PLAČILO|SKUPAJ\s+EUR)\b/i.test(
+    /\b(RAČUN|RACUN|FAKTURA|INVOICE|DDV|VAT|SUBTOTAL|OSNOVA|ZA\s+PLAČILO|AMOUNT\s+DUE|SKUPAJ\s+(?:EUR|USD))\b/i.test(
       combined
     );
 
@@ -125,11 +142,15 @@ function detectDocumentType(
   return "POŠTA";
 }
 
-function extractAmountByLabels(text: string, patterns: RegExp[]): number | null {
+function extractAmountByLabels(
+  text: string,
+  patterns: RegExp[],
+  valuta: ValutaDokumenta
+): number | null {
   for (const pattern of patterns) {
     const match = pattern.exec(text);
     if (match?.[1]) {
-      const parsed = parseSlovenianNumber(match[1]);
+      const parsed = parseDocumentNumber(match[1], valuta);
       if (parsed !== null) return parsed;
     }
   }
@@ -244,15 +265,42 @@ export function extractWithMockAdapter({
   const datumPrejema = extractSlovenianDate(trimmedText);
   const invoiceNumber = extractInvoiceNumber(trimmedText, vrstaDokumenta);
 
-  const neto = extractAmountByLabels(trimmedText, [
-    /(?:Osnova(?:\s+za\s+DDV)?|Neto(?:\s+znesek)?|Skupaj\s+brez\s+DDV)\s*:\s*([\d\.\s]+,\d{1,2}|\d+(?:\.\d{1,2})?)\s*(?:EUR|€)?/i,
-  ]);
-  const ddv = extractAmountByLabels(trimmedText, [
-    /(?<!za\s)(?:Znesek\s+DDV|DDV(?:\s*\d+\s*%)?)\s*:\s*([\d\.\s]+,\d{1,2}|\d+(?:\.\d{1,2})?)\s*(?:EUR|€)?/i,
-  ]);
-  const bruto = extractAmountByLabels(trimmedText, [
-    /(?:Skupaj\s+za\s+plačilo|Za\s+plačilo|Bruto(?:\s+znesek)?|Skupaj\s+z\s+DDV|Končni\s+znesek)\s*:\s*([\d\.\s]+,\d{1,2}|\d+(?:\.\d{1,2})?)\s*(?:EUR|€)?/i,
-  ]);
+  const valuta: ValutaDokumenta =
+    detectCurrencyFromText(trimmedText) ?? DEFAULT_VALUTA;
+
+  const amountCapture =
+    "(?:(?:US\\s*\\$|USD|\\$|EUR|€)\\s*)?([\\d.,\\s]+?)(?=\\s*(?:EUR|€|US\\s*\\$|USD|\\$)?(?:\\s|$|[;\\r\\n]))";
+
+  const neto = extractAmountByLabels(
+    trimmedText,
+    [
+      new RegExp(
+        `\\b(?:Osnova(?:\\s+za\\s+DDV)?|Neto(?:\\s+znesek)?|Skupaj\\s+brez\\s+DDV|Subtotal|Net\\s+Amount)\\s*:\\s*${amountCapture}`,
+        "i"
+      ),
+    ],
+    valuta
+  );
+  const ddv = extractAmountByLabels(
+    trimmedText,
+    [
+      new RegExp(
+        `(?<!za\\s)\\b(?:Znesek\\s+DDV|DDV(?:\\s*\\d+\\s*%)?|Sales\\s+Tax|Tax|VAT(?:\\s*\\d+\\s*%)?)\\s*:\\s*${amountCapture}`,
+        "i"
+      ),
+    ],
+    valuta
+  );
+  const bruto = extractAmountByLabels(
+    trimmedText,
+    [
+      new RegExp(
+        `\\b(?:Skupaj\\s+za\\s+plačilo|Za\\s+plačilo|Bruto(?:\\s+znesek)?|Skupaj\\s+z\\s+DDV|Končni\\s+znesek|Grand\\s+Total|Amount\\s+Due|Balance\\s+Due|Total)\\s*:\\s*${amountCapture}`,
+        "i"
+      ),
+    ],
+    valuta
+  );
 
   const naslovnik = extractSenderOrRecipient(
     trimmedText,
@@ -280,6 +328,7 @@ export function extractWithMockAdapter({
     neto,
     ddv,
     bruto,
+    valuta,
     placano: isPaid ? "plačano" : "",
     zalozenaSredstva: isAdvanced ? "založena sredstva" : "",
   };

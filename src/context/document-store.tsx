@@ -38,6 +38,7 @@ import {
   formatSuspiciousYearWarning,
   GENERIC_HANDWRITING_DESCRIPTION_WARNING,
   getActiveFilenameOptions,
+  getCurrencySymbol,
   getTodayIsoDate,
   getTodaySlovenianDate,
   isGenericHandwritingDescription,
@@ -46,6 +47,7 @@ import {
   isOwnCompanyName,
   isValidSlovenianDate,
   migrateCompaniesRegistry,
+  normalizeCurrencyCode,
   OWN_COMPANY_RECIPIENT_WARNING,
   replaceUnderscoresWithSpaces,
   type CompanyOption,
@@ -207,6 +209,7 @@ const DEFAULT_CONFIDENCE: FieldConfidenceMap = {
   neto: "medium",
   ddv: "medium",
   bruto: "medium",
+  valuta: "high",
   placano: "high",
   zalozenaSredstva: "high",
 };
@@ -661,6 +664,7 @@ export function DocumentStoreProvider({
               neto: number | null;
               ddv: number | null;
               bruto: number | null;
+              valuta?: DocumentMetadata["valuta"];
               placano: DocumentMetadata["placano"];
               zalozenaSredstva: DocumentMetadata["zalozenaSredstva"];
               originalFileName: string;
@@ -690,6 +694,7 @@ export function DocumentStoreProvider({
               neto: rec.neto,
               ddv: rec.ddv,
               bruto: rec.bruto,
+              valuta: normalizeCurrencyCode(rec.valuta),
               placano: rec.placano,
               zalozenaSredstva: rec.zalozenaSredstva,
               fileExtension:
@@ -710,6 +715,7 @@ export function DocumentStoreProvider({
               neto: "high",
               ddv: "high",
               bruto: "high",
+              valuta: "high",
               placano: "high",
               zalozenaSredstva: "high",
             },
@@ -766,6 +772,7 @@ export function DocumentStoreProvider({
         metadata: {
           ...rec.metadata,
           id: rec.docId,
+          valuta: normalizeCurrencyCode(rec.metadata.valuta),
           fileExtension:
             rec.metadata.fileExtension ||
             extractSafeFileExtension(rec.originalFileName) ||
@@ -784,6 +791,7 @@ export function DocumentStoreProvider({
           neto: "high",
           ddv: "high",
           bruto: "high",
+          valuta: "high",
           placano: "high",
           zalozenaSredstva: "high",
         },
@@ -1940,6 +1948,7 @@ export function DocumentStoreProvider({
             neto: null,
             ddv: null,
             bruto: null,
+            valuta: "EUR",
             placano: "",
             zalozenaSredstva: "",
             fileExtension: ext,
@@ -2213,8 +2222,9 @@ export function DocumentStoreProvider({
             filteredWarnings.push(GENERIC_HANDWRITING_DESCRIPTION_WARNING);
           }
           if (!mathCheck.valid) {
+            const sym = getCurrencySymbol(nextMeta.valuta);
             filteredWarnings.push(
-              `Opozorilo pri zneskih: neto + DDV (${mathCheck.expectedBruto?.toFixed(2)} €) se ne ujema z bruto zneskom (${nextMeta.bruto?.toFixed(2)} €).`
+              `Opozorilo pri zneskih: neto + DDV (${mathCheck.expectedBruto?.toFixed(2)} ${sym}) se ne ujema z bruto zneskom (${nextMeta.bruto?.toFixed(2)} ${sym}).`
             );
           }
 
@@ -2624,8 +2634,9 @@ export function DocumentStoreProvider({
         validMeta.bruto
       );
       if (!mathCheck.valid) {
+        const sym = getCurrencySymbol(validMeta.valuta);
         nextWarnings.push(
-          `Opozorilo pri zneskih: neto + DDV (${mathCheck.expectedBruto?.toFixed(2)} €) se ne ujema z bruto zneskom (${validMeta.bruto?.toFixed(2)} €).`
+          `Opozorilo pri zneskih: neto + DDV (${mathCheck.expectedBruto?.toFixed(2)} ${sym}) se ne ujema z bruto zneskom (${validMeta.bruto?.toFixed(2)} ${sym}).`
         );
       }
 
@@ -2652,6 +2663,7 @@ export function DocumentStoreProvider({
         neto: mathCheck.valid ? "high" : "low",
         ddv: mathCheck.valid ? "high" : "low",
         bruto: mathCheck.valid ? "high" : "low",
+        valuta: "high",
         placano: "high",
         zalozenaSredstva: "high",
       };

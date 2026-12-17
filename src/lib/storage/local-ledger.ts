@@ -1,7 +1,11 @@
 import crypto from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
-import type { DocumentMetadata } from "@/lib/schemas/document";
+import {
+  normalizeCurrencyCode,
+  type DocumentMetadata,
+  type ValutaDokumenta,
+} from "@/lib/schemas/document";
 import { extractSafeFileExtension } from "@/lib/security/pdf-validator";
 
 export interface LocalDocumentRecord {
@@ -20,6 +24,7 @@ export interface LocalDocumentRecord {
   neto: number | null;
   ddv: number | null;
   bruto: number | null;
+  valuta?: ValutaDokumenta;
   placano: DocumentMetadata["placano"];
   zalozenaSredstva: DocumentMetadata["zalozenaSredstva"];
   originalFileName: string;
@@ -90,7 +95,10 @@ export async function readLedger(
     const raw = await fs.readFile(filePath, "utf8");
     const parsed = JSON.parse(raw) as Partial<LocalLedgerFile>;
     const documents = Array.isArray(parsed.documents)
-      ? parsed.documents
+      ? parsed.documents.map((doc) => ({
+          ...doc,
+          valuta: normalizeCurrencyCode(doc.valuta),
+        }))
       : [];
     return {
       version: 1,
@@ -236,6 +244,7 @@ export async function upsertLocalDocument(
       neto: input.metadata.neto,
       ddv: input.metadata.ddv,
       bruto: input.metadata.bruto,
+      valuta: normalizeCurrencyCode(input.metadata.valuta),
       placano: input.metadata.placano,
       zalozenaSredstva: input.metadata.zalozenaSredstva,
       originalFileName: input.originalFileName,

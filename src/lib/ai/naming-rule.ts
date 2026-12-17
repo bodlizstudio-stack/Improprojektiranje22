@@ -59,6 +59,10 @@ const TOKEN_ALIASES: Record<string, string> = {
   VSOTA: "{ZNESEK}",
   ZNESK: "{ZNESEK}",
   BRUTO_EUR: "{ZNESEK_EUR}",
+  ZNESEK_VALUTA: "{ZNESEK_EUR}",
+  BRUTO_VALUTA: "{ZNESEK_EUR}",
+  ZNESEK_USD: "{ZNESEK_EUR}",
+  CURRENCY: "{VALUTA}",
   FIRMA: "{PODJETJE}",
   NASE_PODJETJE: "{PODJETJE}",
   SIFR: "{SIFRA}",
@@ -101,6 +105,7 @@ function mapSegmentToTokenOrLiteral(rawSegment: string): string {
   }
   if (key.startsWith("podjet")) return "{PODJETJE}";
   if (key.startsWith("znes")) return "{ZNESEK}";
+  if (key.startsWith("valut")) return "{VALUTA}";
   if (key.startsWith("datum")) return "{DATUM}";
   if (key.startsWith("mesec")) return "{MESEC}";
   if (key === "zaporedna" || key === "st") return "{ID}";

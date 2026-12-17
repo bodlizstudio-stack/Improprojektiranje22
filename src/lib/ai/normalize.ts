@@ -4,12 +4,15 @@ import {
   cleanRecipientLegalForm,
   computeMesecObracuna,
   deduplicateServiceDescription,
+  DEFAULT_VALUTA,
+  detectCurrencyFromText,
   classifyEmailDocumentType,
   DEFAULT_COMPANIES,
   DESIGN_COMPANY_CODE,
   findSuspiciousYearInDescription,
   formatSuspiciousYearWarning,
   GENERIC_HANDWRITING_DESCRIPTION_WARNING,
+  getCurrencySymbol,
   getTodaySlovenianDate,
   isEmailDocumentContext,
   isGenericHandwritingDescription,
@@ -17,12 +20,14 @@ import {
   isOwnCompanyName,
   MAIN_COMPANY_CODE,
   isValidSlovenianDate,
+  normalizeCurrencyCode,
   normalizeDatesInDescription,
   OWN_COMPANY_RECIPIENT_WARNING,
   truncateServiceDescription,
   UNCERTAIN_FIELD_NAMES,
   type AiRawExtraction,
   type CompanyOption,
+  type ValutaDokumenta,
   type VrstaDokumenta,
 } from "@/lib/schemas/document";
 import type {
@@ -171,6 +176,12 @@ export function normalizeRawExtractionToResult(
       ? raw.bruto
       : null;
 
+  const rawValutaTrimmed =
+    typeof raw.valuta === "string" ? raw.valuta.trim() : "";
+  const valuta: ValutaDokumenta = rawValutaTrimmed
+    ? normalizeCurrencyCode(rawValutaTrimmed)
+    : detectCurrencyFromText(context?.sourceText) ?? DEFAULT_VALUTA;
+
   const fields: ExtractedFieldsDraft = {
     datumPrejema,
     mesecObracuna,
@@ -184,6 +195,7 @@ export function normalizeRawExtractionToResult(
     neto,
     ddv,
     bruto,
+    valuta,
     placano: raw.placano ?? "",
     zalozenaSredstva: raw.zalozenaSredstva ?? "",
   };
@@ -229,6 +241,7 @@ export function normalizeRawExtractionToResult(
     neto: invoiceDoc ? (neto !== null ? "high" : "low") : "high",
     ddv: invoiceDoc ? (ddv !== null ? "high" : "medium") : "high",
     bruto: invoiceDoc ? (bruto !== null ? "high" : "low") : "high",
+    valuta: "high",
     placano: "high",
     zalozenaSredstva: "high",
   };
@@ -282,8 +295,9 @@ export function normalizeRawExtractionToResult(
 
   const mathCheck = checkInvoiceMath(neto, ddv, bruto);
   if (!mathCheck.valid) {
+    const currencySymbol = getCurrencySymbol(valuta);
     warnings.push(
-      `Opozorilo pri zneskih: neto + DDV (${mathCheck.expectedBruto?.toFixed(2)} €) se ne ujema z bruto zneskom (${bruto?.toFixed(2)} €).`
+      `Opozorilo pri zneskih: neto + DDV (${mathCheck.expectedBruto?.toFixed(2)} ${currencySymbol}) se ne ujema z bruto zneskom (${bruto?.toFixed(2)} ${currencySymbol}).`
     );
     confidence.neto = "low";
     confidence.ddv = "low";

@@ -1,6 +1,7 @@
 import type {
   CompanyOption,
   PlacanoValue,
+  ValutaDokumenta,
   VrstaDokumenta,
   ZalozenaValue,
 } from "@/lib/schemas/document";
@@ -57,6 +58,7 @@ export interface ExtractedFieldsDraft {
   neto: number | null;
   ddv: number | null;
   bruto: number | null;
+  valuta: ValutaDokumenta;
   placano: PlacanoValue;
   zalozenaSredstva: ZalozenaValue;
 }

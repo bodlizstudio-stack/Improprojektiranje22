@@ -37,6 +37,7 @@ Polja JSON objekta:
   "neto": number ali null,
   "ddv": number ali null,
   "bruto": number ali null,
+  "valuta": "EUR | USD",
   "placano": "" ali "plačano",
   "zalozenaSredstva": "" ali "založena sredstva",
   "hasHandwriting": boolean,
@@ -100,7 +101,8 @@ ${companyList}
 - E-POŠTA (", EMAIL"): Če gre za .eml datoteko ali PDF izpis e-maila ("Gmail - ...", "Outlook - ...", "Od:/Za:/Zadeva:"), je "vrstaDokumenta" "DOPIS", kadar je pošiljatelj ("Od:"/"From:") INPRO (INPRO GROUP, INPRO 22, INPRO PROJEKTIRANJE, INOVATIVNO PROJEKTIRANJE ali domena podjetja), vključno s pošto sebi ali sodelavcem. Prejeti e-mail zunanjega pošiljatelja je "POŠTA", razen uradnega izhodnega dopisa INPRO. V obeh primerih na konec "vrstaStoritve" dodaj ", EMAIL" (pripis ohrani tudi pri skrajšanju na 65 znakov).
 - STROGI ZAPIS DATUMOV V "vrstaStoritve": Vsi datumi v polju "vrstaStoritve" (pri e-mailih, sestankih, rokih, planih dela in ročnih zapiskih) MORAJO biti zapisani strogo v obliki DD.MM.LLLL z vodilnimi ničlami (npr. "03.12.2026", "13.03.2026" — NIKOLI "3.12.2026" ali "13.3.2026").
 - Pri računih za cestnino ("HRVATSKE AUTOCESTE") vedno preberi glavno 10-mestno številko računa ("Račun br.", npr. "7011294265"), NE številke transakcije.
-- Datum prejema zapiši kot DD.MM.LLLL (npr. "12.11.2026"). Zneske neto, ddv in bruto zapiši kot števila s piko (npr. 793 ali 14.5), brez oznake EUR.
+- Datum prejema zapiši kot DD.MM.LLLL (npr. "12.11.2026"). Zneske neto, ddv in bruto zapiši kot čista števila s piko brez oznake valute (npr. 793 ali 14.5), brez preračunavanja med valutami in brez izgube natančnosti.
+- VALUTA ZNESKOV ("valuta"): Prepoznaj valuto zneskov (neto, ddv, bruto). Privzeto zapiši "EUR" (tudi kadar valuta ni navedena ali zneskov ni). Kadar je pri zneskih na dokumentu izrecno naveden dolar ("$", "USD", "US$", "US Dollar" ipd. — pazi, da dolarja NE zamenjaš z EUR in zneskov NE preračunavaš v evre), OBVEZNO zapiši "valuta": "USD". Kadar je naveden evro ("€", "EUR"), zapiši "valuta": "EUR".
 
 5. PRAVILA ZA ROKOPIS IN ROČNE PRIPISKE:
 - Celostno vizualno branje: preglej celotno stran, tudi ročne pripise na robovih, žige in opombe.
@@ -109,7 +111,7 @@ ${companyList}
   * V 2. kolono ("vrstaStoritve") po vrsti zapiši preostale osebe (če jih je več), kaj se dogaja (jedrnato, 2-3 ključne besede) in čisto na koncu datum (in uro) v formatu DD.MM.LLLL (npr. "LUKA POVHE, ŽIGA POVHE, DELO DNE 03.12.2026" ali "OGLED OBJEKTA, 13.03.2026 OB 9.00").
 - Če je na računu ali dopisu na roke pripisano ime projekta, investitorja ali lokacije, to vključi v "vrstaStoritve" (do 65 znakov, z VELIKIMI ČRKAMI).
 - Če je na roke ali s štampiljko zapisano "plačano", "poravnano" ali "gotovina", nastavi "placano": "plačano". Če je zapisano "založeno", nastavi "založena sredstva".
-- Če je del rokopisa nejasen ali delno nečitljiv, NE izmišljuj podatkov: zapiši najbolj verjetno obliko (ali pusti null / "") in ime polja dodaj v "uncertainFields" (dovoljena imena: "datumPrejema", "vrstaDokumenta", "podjetje", "stInterneFakture", "stDobaviteljeveFakture", "naslovnik", "vrstaStoritve", "neto", "ddv", "bruto", "placano", "zalozenaSredstva").
+- Če je del rokopisa nejasen ali delno nečitljiv, NE izmišljuj podatkov: zapiši najbolj verjetno obliko (ali pusti null / "") in ime polja dodaj v "uncertainFields" (dovoljena imena: "datumPrejema", "vrstaDokumenta", "podjetje", "stInterneFakture", "stDobaviteljeveFakture", "naslovnik", "vrstaStoritve", "neto", "ddv", "bruto", "valuta", "placano", "zalozenaSredstva").
 - Nastavi "hasHandwriting": true ter v "handwritingNote" zapiši kratek povzetek v slovenščini, ko dokument vsebuje rokopis; sicer "hasHandwriting": false, "handwritingNote": null, "uncertainFields": [].${customSection}`;
 }
 

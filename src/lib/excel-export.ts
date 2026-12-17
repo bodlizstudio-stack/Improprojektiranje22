@@ -3,10 +3,45 @@ import {
   computeDatumA,
   computeMesecObracuna,
   generateDocumentFilename,
+  normalizeCurrencyCode,
   slovenianDateToUtcDate,
   type DocumentMetadata,
   type FilenameRenderOptions,
+  type ValutaDokumenta,
 } from "@/lib/schemas/document";
+
+export const EXCEL_EUR_NUM_FMT = "#,##0.00 €";
+export const EXCEL_USD_NUM_FMT = "#,##0.00 $";
+
+function isEurExcelNumFmt(fmt: string): boolean {
+  return /€|\bEUR\b/i.test(fmt);
+}
+
+function isUsdExcelNumFmt(fmt: string): boolean {
+  if (isEurExcelNumFmt(fmt)) return false;
+  // Izključi lokalne Excel predpone valute [$X-...], razen ameriškega dolarja [$$-...]
+  const withoutNonUsdBrackets = fmt.replace(/\[\$(?!\$)[^\]]*\]/g, "");
+  return /\$|\bUSD\b/i.test(withoutNonUsdBrackets);
+}
+
+/**
+ * Določi Excel obliko zneska (EUR ali USD) za stolpce neto/ddv/bruto.
+ * Pri dodajanju v obstoječo predlogo prepreči, da bi se dolarski znesek oblikoval v €
+ * ali evrski znesek v $, kadar je zadnja vrstica predloge v drugi valuti.
+ */
+export function resolveAmountNumFmt(
+  valuta?: ValutaDokumenta | string | null,
+  templateNumFmt?: string | null
+): string {
+  const currency = normalizeCurrencyCode(valuta);
+  const tpl = typeof templateNumFmt === "string" ? templateNumFmt.trim() : "";
+
+  if (currency === "USD") {
+    return tpl && isUsdExcelNumFmt(tpl) ? tpl : EXCEL_USD_NUM_FMT;
+  }
+
+  return tpl && !isUsdExcelNumFmt(tpl) ? tpl : EXCEL_EUR_NUM_FMT;
+}
 
 export const EXCEL_COLUMNS = [
   { header: "ID", key: "id", width: 10 },
@@ -92,7 +127,8 @@ export function styleDataRow(
   row: ExcelJS.Row,
   isEven: boolean,
   applyZebra: boolean,
-  templateRow?: ExcelJS.Row | null
+  templateRow?: ExcelJS.Row | null,
+  valuta?: ValutaDokumenta | string | null
 ): void {
   row.height = templateRow?.height || 22;
 
@@ -141,10 +177,10 @@ export function styleDataRow(
         ? { ...templateCell.alignment }
         : { vertical: "middle", horizontal: "center" };
     } else if (colNumber >= 11 && colNumber <= 13) {
-      cell.numFmt =
-        typeof templateCell?.numFmt === "string" && templateCell.numFmt
-          ? templateCell.numFmt
-          : "#,##0.00 €";
+      cell.numFmt = resolveAmountNumFmt(
+        valuta,
+        typeof templateCell?.numFmt === "string" ? templateCell.numFmt : null
+      );
       cell.alignment = templateCell?.alignment
         ? { ...templateCell.alignment }
         : { vertical: "middle", horizontal: "right" };
@@ -236,7 +272,7 @@ export function buildExcelWorkbook(
   documents.forEach((doc, index) => {
     const values = buildDocumentRowValues(doc, filenameOptions);
     const row = sheet.addRow(values);
-    styleDataRow(row, index % 2 === 1, true);
+    styleDataRow(row, index % 2 === 1, true, null, doc.valuta);
   });
 
   ensureExcelColumnWidths(sheet);

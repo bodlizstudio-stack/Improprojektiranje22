@@ -30,13 +30,17 @@ import {
   GENERIC_HANDWRITING_DESCRIPTION_WARNING,
   generateDocumentFilename,
   getActiveFilenameOptions,
+  getCurrencySymbol,
   isGenericHandwritingDescription,
   isInvoiceType,
   isOwnCompanyName,
   isValidSlovenianDate,
+  normalizeCurrencyCode,
   OWN_COMPANY_RECIPIENT_WARNING,
+  VALUTE_DOKUMENTOV,
   VRSTE_DOKUMENTOV,
   type DocumentMetadata,
+  type ValutaDokumenta,
   type VrstaDokumenta,
 } from "@/lib/schemas/document";
 import {
@@ -127,6 +131,8 @@ export function MetadataEditor() {
   const isConfirmedLocked = isConfirmed && !isConfirmedEditing;
   const meta = isConfirmedEditing ? confirmedDraft : selectedDocument.metadata;
   const isInvoice = isInvoiceType(meta.vrstaDokumenta);
+  const currencyCode = normalizeCurrencyCode(meta.valuta);
+  const currencySymbol = getCurrencySymbol(currencyCode);
   const mathCheck = checkInvoiceMath(meta.neto, meta.ddv, meta.bruto);
   const dateValid = isValidSlovenianDate(meta.datumPrejema);
   const naslovnikIsOwnCompany = isOwnCompanyName(meta.naslovnik, companies);
@@ -613,7 +619,7 @@ export function MetadataEditor() {
                 className="inline-flex items-center gap-1 rounded bg-amber-200/80 px-2 py-0.5 text-[10px] font-semibold text-amber-950 hover:bg-amber-300 dark:bg-amber-800/60 dark:text-amber-100"
               >
                 <Calculator className="h-3 w-3" />
-                Nastavi bruto na {(meta.neto + meta.ddv).toFixed(2)} €
+                Nastavi bruto na {(meta.neto + meta.ddv).toFixed(2)} {currencySymbol}
               </button>
             )}
           </div>
@@ -839,10 +845,14 @@ export function MetadataEditor() {
           />
         </div>
 
-        {/* Vrstica 6: Neto + DDV + Bruto */}
-        <div className="grid grid-cols-3 gap-2.5">
+        {/* Vrstica 6: Neto + DDV + Bruto + Valuta */}
+        <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-[1fr_1fr_1fr_5.5rem]">
           <div>
-            <FieldLabel htmlFor="meta-neto" label="Neto (€)" field="neto" />
+            <FieldLabel
+              htmlFor="meta-neto"
+              label={`Neto (${currencySymbol})`}
+              field="neto"
+            />
             <input
               id="meta-neto"
               type="number"
@@ -861,7 +871,11 @@ export function MetadataEditor() {
           </div>
 
           <div>
-            <FieldLabel htmlFor="meta-ddv" label="DDV (€)" field="ddv" />
+            <FieldLabel
+              htmlFor="meta-ddv"
+              label={`DDV (${currencySymbol})`}
+              field="ddv"
+            />
             <input
               id="meta-ddv"
               type="number"
@@ -880,7 +894,11 @@ export function MetadataEditor() {
           </div>
 
           <div>
-            <FieldLabel htmlFor="meta-bruto" label="Bruto (€)" field="bruto" />
+            <FieldLabel
+              htmlFor="meta-bruto"
+              label={`Bruto (${currencySymbol})`}
+              field="bruto"
+            />
             <input
               id="meta-bruto"
               type="number"
@@ -896,6 +914,27 @@ export function MetadataEditor() {
               }
               className={inputClass("bruto", "font-mono font-semibold")}
             />
+          </div>
+
+          <div>
+            <FieldLabel htmlFor="meta-valuta" label="Valuta" field="valuta" />
+            <select
+              id="meta-valuta"
+              disabled={isConfirmedLocked}
+              value={currencyCode}
+              onChange={(e) =>
+                applyFieldPatch({
+                  valuta: e.target.value as ValutaDokumenta,
+                })
+              }
+              className={inputClass("valuta", "font-mono font-semibold")}
+            >
+              {VALUTE_DOKUMENTOV.map((valuta) => (
+                <option key={valuta} value={valuta}>
+                  {valuta} ({getCurrencySymbol(valuta)})
+                </option>
+              ))}
+            </select>
           </div>
         </div>
 

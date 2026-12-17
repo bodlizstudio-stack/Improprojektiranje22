@@ -2,6 +2,7 @@ import JSZip from "jszip";
 import {
   generateDocumentFilename,
   type FilenameRenderOptions,
+  type ValutaDokumenta,
   type VrstaDokumenta,
 } from "@/lib/schemas/document";
 import { extractSafeFileExtension } from "@/lib/security/pdf-validator";
@@ -17,6 +18,7 @@ export interface ZipDocumentEntry {
     bruto?: number | null;
     neto?: number | null;
     ddv?: number | null;
+    valuta?: ValutaDokumenta | string | null;
     podjetje: string;
     sifraPodjetja?: string;
     datumPrejema: string;

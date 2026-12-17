@@ -181,7 +181,7 @@ export async function POST(request: NextRequest) {
       values.forEach((val, colIdx) => {
         targetRow.getCell(colIdx + 1).value = val;
       });
-      styleDataRow(targetRow, index % 2 === 1, false, templateRow);
+      styleDataRow(targetRow, index % 2 === 1, false, templateRow, doc.valuta);
       targetRow.commit();
     });
 

@@ -15,6 +15,110 @@ export type PlacanoValue = (typeof PLACANO_VALUES)[number];
 export const ZALOZENA_VALUES = ["", "založena sredstva"] as const;
 export type ZalozenaValue = (typeof ZALOZENA_VALUES)[number];
 
+export const VALUTE_DOKUMENTOV = ["EUR", "USD"] as const;
+export type ValutaDokumenta = (typeof VALUTE_DOKUMENTOV)[number];
+export const DEFAULT_VALUTA: ValutaDokumenta = "EUR";
+
+/**
+ * Normalizira oznako valute v strogo kodo "EUR" ali "USD" (privzeto "EUR").
+ */
+export function normalizeCurrencyCode(value: unknown): ValutaDokumenta {
+  if (typeof value !== "string") return DEFAULT_VALUTA;
+  const trimmed = value.trim().toUpperCase();
+  if (!trimmed) return DEFAULT_VALUTA;
+  if (
+    trimmed === "USD" ||
+    trimmed === "$" ||
+    trimmed === "US$" ||
+    trimmed === "US $" ||
+    trimmed === "USD$" ||
+    trimmed === "USD $" ||
+    trimmed === "$USD" ||
+    trimmed === "DOLLAR" ||
+    trimmed === "DOLLARS" ||
+    trimmed === "US DOLLAR" ||
+    trimmed === "US DOLLARS" ||
+    trimmed === "DOLAR" ||
+    trimmed === "DOLARJI" ||
+    trimmed === "DOLARJEV"
+  ) {
+    return "USD";
+  }
+  return DEFAULT_VALUTA;
+}
+
+export function getCurrencySymbol(
+  valuta?: ValutaDokumenta | string | null
+): "€" | "$" {
+  return normalizeCurrencyCode(valuta) === "USD" ? "$" : "€";
+}
+
+export function formatCurrencyAmount(
+  value: number | null | undefined,
+  valuta?: ValutaDokumenta | string | null
+): string {
+  if (value === null || value === undefined || !Number.isFinite(value)) {
+    return "—";
+  }
+  const symbol = getCurrencySymbol(valuta);
+  return `${value.toFixed(2).replace(".", ",")} ${symbol}`;
+}
+
+const STRONG_USD_AMOUNT_REGEX =
+  /(?:Total|Amount\s+Due|Balance\s+Due|Grand\s+Total|Subtotal|Skupaj(?:\s+za\s+plačilo)?|Za\s+plačilo|Bruto|Neto|Končni\s+znesek)\s*:?\s*(?:(?:US\s*\$|\$|USD)\s*\d|\d[\d.,\s]*\s*(?:USD|US\s*\$|\$))/i;
+const STRONG_EUR_AMOUNT_REGEX =
+  /(?:Total|Amount\s+Due|Balance\s+Due|Grand\s+Total|Subtotal|Skupaj(?:\s+za\s+plačilo)?|Za\s+plačilo|Bruto|Neto|Končni\s+znesek)\s*:?\s*(?:(?:€|EUR)\s*\d|\d[\d.,\s]*\s*(?:EUR|€))/i;
+const EXPLICIT_USD_TOKEN_REGEX =
+  /\bUSD\b|\bUS\s*\$|\$\s*\d[\d.,]*|\d[\d.,]*\s*\$|\bUS\s+DOLLARS?\b/i;
+const EXPLICIT_EUR_TOKEN_REGEX = /€|\bEUR\b/i;
+
+/**
+ * Zazna izrecno navedeno valuto iz besedila dokumenta (USD ali EUR), sicer vrne null.
+ * Pri dvomu ali mešanih valutah brez jasnega dolarskega zneska nikoli ne zamenja EUR za USD.
+ */
+export function detectCurrencyFromText(
+  text?: string | null
+): ValutaDokumenta | null {
+  const source = (text ?? "").trim();
+  if (!source) return null;
+
+  const hasStrongUsd = STRONG_USD_AMOUNT_REGEX.test(source);
+  const hasStrongEur = STRONG_EUR_AMOUNT_REGEX.test(source);
+  if (hasStrongUsd && !hasStrongEur) return "USD";
+  if (hasStrongEur && !hasStrongUsd) return "EUR";
+
+  const hasUsd = EXPLICIT_USD_TOKEN_REGEX.test(source);
+  const hasEur = EXPLICIT_EUR_TOKEN_REGEX.test(source);
+  if (hasUsd && !hasEur) return "USD";
+  if (hasEur && !hasUsd) return "EUR";
+
+  return null;
+}
+
+const CurrencyFieldSchema = z.preprocess((value) => {
+  if (value === undefined || value === null || value === "") {
+    return DEFAULT_VALUTA;
+  }
+  if (typeof value === "string") {
+    const upper = value.trim().toUpperCase();
+    if (upper === "EUR" || upper === "€" || upper === "EURO") {
+      return "EUR";
+    }
+    if (
+      upper === "USD" ||
+      upper === "$" ||
+      upper === "US$" ||
+      upper === "US $" ||
+      upper === "USD$" ||
+      upper === "USD $" ||
+      upper === "$USD"
+    ) {
+      return "USD";
+    }
+  }
+  return value;
+}, z.enum(VALUTE_DOKUMENTOV));
+
 export interface CompanyOption {
   code: string;
   name: string;
@@ -966,6 +1070,7 @@ export const DocumentMetadataSchema = z
     neto: z.number().finite().min(0, "Neto znesek ne more biti negativen.").nullable().default(null),
     ddv: z.number().finite().min(0, "DDV ne more biti negativen.").nullable().default(null),
     bruto: z.number().finite().min(0, "Bruto znesek ne more biti negativen.").nullable().default(null),
+    valuta: CurrencyFieldSchema.default(DEFAULT_VALUTA),
     placano: z.enum(PLACANO_VALUES).default(""),
     zalozenaSredstva: z.enum(ZALOZENA_VALUES).default(""),
     fileExtension: z.string().trim().max(16).nullable().optional(),
@@ -1058,7 +1163,8 @@ export const FILENAME_TEMPLATE_TOKENS: readonly FilenameTemplateTokenInfo[] = [
   { token: "{NASLOVNIK}", label: "Naslovnik / pošiljatelj", example: "GEO-MERITVE D.O.O." },
   { token: "{OPIS}", label: "Vrsta storitve / opis", example: "GEODETSKI NAČRT" },
   { token: "{ZNESEK}", label: "Bruto znesek", example: "793" },
-  { token: "{ZNESEK_EUR}", label: "Bruto znesek + EUR", example: "793 EUR" },
+  { token: "{ZNESEK_EUR}", label: "Bruto znesek + valuta", example: "793 EUR" },
+  { token: "{VALUTA}", label: "Valuta (EUR / USD)", example: "EUR" },
   { token: "{NETO}", label: "Neto znesek", example: "650" },
   { token: "{DDV}", label: "Znesek DDV", example: "143" },
   { token: "{PODJETJE}", label: "Podjetje", example: "INPRO GROUP D.O.O." },
@@ -1098,7 +1204,7 @@ function normalizeOutputExtension(ext?: string | null): string {
 /**
  * Deterministično sestavi ime datoteke po strogem pravilu podjetja INPRO GROUP
  * ali po izbirni predlogi po meri, kadar je ta aktivna:
- * {ID}_{VRSTA_DOK}_{ST_FAKTURE}_{NASLOVNIK}_{VRSTA_STORITVE}_{ZNESEK} EUR_{PODJETJE}_prejeto dne {DATUM}.pdf
+ * {ID}_{VRSTA_DOK}_{ST_FAKTURE}_{NASLOVNIK}_{VRSTA_STORITVE}_{ZNESEK} {VALUTA}_{PODJETJE}_prejeto dne {DATUM}.pdf
  */
 export function generateDocumentFilename(
   doc: {
@@ -1111,6 +1217,7 @@ export function generateDocumentFilename(
     bruto?: number | null;
     neto?: number | null;
     ddv?: number | null;
+    valuta?: ValutaDokumenta | string | null;
     podjetje: string;
     sifraPodjetja?: string;
     datumPrejema: string;
@@ -1143,8 +1250,9 @@ export function generateDocumentFilename(
     replaceUnderscoresWithSpaces(doc.vrstaStoritve || "").toUpperCase()
   );
 
+  const currencyCode = normalizeCurrencyCode(doc.valuta);
   const amountPart = formatAmountForFilename(doc.bruto);
-  const amountWithCurrency = `${amountPart} EUR`;
+  const amountWithCurrency = `${amountPart} ${currencyCode}`;
 
   const podjetjePart = sanitizeFilenameSegment(doc.podjetje || "");
   const datumPart = sanitizeFilenameSegment(doc.datumPrejema || "");
@@ -1171,7 +1279,9 @@ export function generateDocumentFilename(
   );
   const placanoPart = sanitizeFilenameSegment(doc.placano || "");
   const zalozenaPart = sanitizeFilenameSegment(doc.zalozenaSredstva || "");
-  const znesekEurPart = amountPart ? `${amountPart} EUR` : "";
+  const znesekWithCurrencyPart = amountPart
+    ? `${amountPart} ${currencyCode}`
+    : "";
 
   const tokenMap: Record<string, string> = {
     ID: idPart,
@@ -1186,7 +1296,9 @@ export function generateDocumentFilename(
     ZADEVA: storitevPart,
     ZNESEK: amountPart,
     BRUTO: amountPart,
-    ZNESEK_EUR: znesekEurPart,
+    ZNESEK_EUR: znesekWithCurrencyPart,
+    ZNESEK_VALUTA: znesekWithCurrencyPart,
+    VALUTA: currencyCode,
     NETO: netoPart,
     DDV: ddvPart,
     PODJETJE: podjetjePart,
@@ -1246,6 +1358,7 @@ export const UNCERTAIN_FIELD_NAMES = [
   "neto",
   "ddv",
   "bruto",
+  "valuta",
   "placano",
   "zalozenaSredstva",
 ] as const;
@@ -1266,6 +1379,7 @@ export const AiRawExtractionSchema = z.object({
   neto: z.number().finite().nullable().optional(),
   ddv: z.number().finite().nullable().optional(),
   bruto: z.number().finite().nullable().optional(),
+  valuta: z.string().max(32).nullable().optional(),
   placano: z.enum(PLACANO_VALUES).nullable().optional(),
   zalozenaSredstva: z.enum(ZALOZENA_VALUES).nullable().optional(),
   hasHandwriting: z.boolean().nullable().optional(),
@@ -1326,6 +1440,7 @@ export const ExportZipDraftDocumentSchema = z.object({
   neto: z.number().finite().min(0).nullable().default(null),
   ddv: z.number().finite().min(0).nullable().default(null),
   bruto: z.number().finite().min(0).nullable().default(null),
+  valuta: CurrencyFieldSchema.default(DEFAULT_VALUTA),
   placano: z.enum(PLACANO_VALUES).default(""),
   zalozenaSredstva: z.enum(ZALOZENA_VALUES).default(""),
   fileExtension: z.string().trim().max(16).nullable().optional(),
