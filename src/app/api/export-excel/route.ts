@@ -3,9 +3,13 @@ import { NextRequest, NextResponse } from "next/server";
 import {
   buildDocumentRowValues,
   buildExcelWorkbook,
+  detectHeaderRowInSheet,
   ensureExcelColumnWidths,
+  ensureIssueDateColumnInSheet,
+  excelColumnNumberToLetter,
   findLastDataRowNumber,
   styleDataRow,
+  writeIssueDateToCell,
 } from "@/lib/excel-export";
 import {
   ExportExcelRequestSchema,
@@ -171,23 +175,40 @@ export async function POST(request: NextRequest) {
       ? { customTemplate, caseStyle }
       : undefined;
 
+    const hasHeaderRow = detectHeaderRowInSheet(sheet);
+    const {
+      columnNumber: issueDateColNumber,
+      added: addedIssueDateColumn,
+      maxColNumber,
+    } = ensureIssueDateColumnInSheet(sheet, hasHeaderRow);
+
     const lastRowNumber = findLastDataRowNumber(sheet);
     const templateRow =
       lastRowNumber > 1 ? sheet.getRow(lastRowNumber) : null;
+    const issueDateTemplateCell = templateRow
+      ? templateRow.getCell(issueDateColNumber)
+      : null;
 
     parsedDocs.data.documents.forEach((doc, index) => {
       const targetRow = sheet.getRow(lastRowNumber + 1 + index);
       const values = buildDocumentRowValues(doc, filenameOptions);
-      values.forEach((val, colIdx) => {
-        targetRow.getCell(colIdx + 1).value = val;
-      });
+      // Zapiši standardne stolpce A..Q (1..17)
+      for (let colIdx = 0; colIdx < 17; colIdx++) {
+        targetRow.getCell(colIdx + 1).value = values[colIdx];
+      }
       styleDataRow(targetRow, index % 2 === 1, false, templateRow, doc.valuta);
+      // Zapiši DATUM DOKUMENTA (pravi Excel Date) v obstoječi ali novo dodani stolpec
+      writeIssueDateToCell(
+        targetRow.getCell(issueDateColNumber),
+        doc.datumDokumenta,
+        issueDateTemplateCell
+      );
       targetRow.commit();
     });
 
     ensureExcelColumnWidths(sheet);
     const updatedLastRow = Math.max(1, findLastDataRowNumber(sheet));
-    sheet.autoFilter = `A1:Q${updatedLastRow}`;
+    sheet.autoFilter = `A1:${excelColumnNumberToLetter(maxColNumber)}${updatedLastRow}`;
 
     const outBuffer = await workbook.xlsx.writeBuffer();
     const stem = buildAsciiAttachmentStem(fileEntry.name);
@@ -198,6 +219,8 @@ export async function POST(request: NextRequest) {
         "Content-Type":
           "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         "Content-Disposition": `attachment; filename="${stem}_posodobljeno_${today}.xlsx"`,
+        "X-Excel-Issue-Date-Column": excelColumnNumberToLetter(issueDateColNumber),
+        "X-Excel-Issue-Date-Added": addedIssueDateColumn ? "1" : "0",
         "Cache-Control": "no-store",
       },
     });

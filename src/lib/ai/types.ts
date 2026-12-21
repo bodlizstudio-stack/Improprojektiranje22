@@ -47,6 +47,7 @@ export type FieldConfidence = "high" | "medium" | "low";
 
 export interface ExtractedFieldsDraft {
   datumPrejema: string;
+  datumDokumenta: string;
   mesecObracuna: string;
   vrstaDokumenta: VrstaDokumenta;
   podjetje: string;

@@ -31,6 +31,7 @@ import {
   generateDocumentFilename,
   getActiveFilenameOptions,
   getTodaySlovenianDate,
+  isOutgoingDocumentType,
   normalizeCurrencyCode,
   VRSTE_DOKUMENTOV,
 } from "@/lib/schemas/document";
@@ -118,6 +119,7 @@ export function LedgerView() {
       ).toLowerCase();
       return (
         String(m.id).includes(q) ||
+        (m.datumDokumenta || "").toLowerCase().includes(q) ||
         m.naslovnik.toLowerCase().includes(q) ||
         m.vrstaStoritve.toLowerCase().includes(q) ||
         m.stInterneFakture.toLowerCase().includes(q) ||
@@ -741,6 +743,7 @@ export function LedgerView() {
                 <tr className="border-b border-slate-200 bg-[#F8FAFC] text-[11px] font-semibold uppercase tracking-wider text-slate-600 dark:border-[#27272A] dark:bg-[#09090B] dark:text-zinc-400">
                   <th className="px-3 py-3">ID</th>
                   <th className="px-3 py-3">Datum</th>
+                  <th className="px-3 py-3">DATUM DOK.</th>
                   <th className="px-3 py-3">Vrsta</th>
                   <th className="px-3 py-3">Podjetje (šifra)</th>
                   <th className="px-3 py-3">Št. fakture</th>
@@ -776,6 +779,23 @@ export function LedgerView() {
                       </td>
                       <td className="whitespace-nowrap px-3 py-2.5 font-mono text-slate-600 dark:text-zinc-300">
                         {m.datumPrejema}
+                      </td>
+                      <td
+                        className="whitespace-nowrap px-3 py-2.5 font-mono text-slate-600 dark:text-zinc-300"
+                        title={
+                          isOutgoingDocumentType(m.vrstaDokumenta)
+                            ? "Izdano dne"
+                            : "Datum dokumenta"
+                        }
+                      >
+                        <div className="leading-tight">
+                          <span>{m.datumDokumenta || "—"}</span>
+                          {isOutgoingDocumentType(m.vrstaDokumenta) && (
+                            <span className="block font-sans text-[10px] font-medium text-[#0F766E]/80 dark:text-[#2DD4BF]/80">
+                              izdano dne
+                            </span>
+                          )}
+                        </div>
                       </td>
                       <td className="whitespace-nowrap px-3 py-2.5">
                         <span className="rounded bg-slate-100 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-slate-700 dark:bg-zinc-800 dark:text-zinc-300">

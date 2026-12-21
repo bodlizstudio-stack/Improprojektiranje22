@@ -6,6 +6,7 @@ import {
   isEmailDocumentContext,
   isInproEmailSender,
   isValidSlovenianDate,
+  normalizeDateToSlovenian,
   type AiRawExtraction,
   type CompanyOption,
   type ValutaDokumenta,
@@ -58,6 +59,57 @@ function extractSlovenianDate(text: string): string | null {
     const candidate = `${m[1]!.padStart(2, "0")}.${m[2]!.padStart(2, "0")}.${m[3]!}`;
     if (isValidSlovenianDate(candidate)) return candidate;
   }
+  return null;
+}
+
+const DATE_VALUE_TOKEN =
+  "(\\d{1,2}\\.\\s*\\d{1,2}\\.\\s*(?:\\d{4}|\\d{2})|\\d{4}-\\d{2}-\\d{2}|\\d{1,2}\\/\\d{1,2}\\/(?:\\d{4}|\\d{2}))";
+
+function extractDocumentDate(text: string, vrsta: VrstaDokumenta): string | null {
+  const explicitPatterns = [
+    new RegExp(
+      `\\b(?:Datum\\s+izdaje(?:\\s+(?:računa|racuna|dokumenta|fakture))?|Datum\\s+(?:računa|racuna|dokumenta|dopisa|fakture)|Invoice\\s+Date|Issue\\s+Date|Date\\s+of\\s+Issue|Document\\s+Date|Issued\\s+on)\\s*:?\\s*${DATE_VALUE_TOKEN}`,
+      "i"
+    ),
+    new RegExp(`\\b(?:Poslano|Sent|Date)\\s*:\\s*(?:[A-Za-zčšžČŠŽ]+,?\\s*)?${DATE_VALUE_TOKEN}`, "i"),
+    new RegExp(`,\\s*dne\\s+${DATE_VALUE_TOKEN}`, "i"),
+    new RegExp(`\\b(?:Izdano(?:\\s+dne)?|Issued)\\s*:?\\s*${DATE_VALUE_TOKEN}`, "i"),
+    new RegExp(
+      `\\b(?:Datum)\\s*(?!prejema\\b|zapadlosti\\b|valute\\b|plačila\\b|placila\\b|roka\\b|opravljene\\b):\\s*${DATE_VALUE_TOKEN}`,
+      "i"
+    ),
+  ];
+
+  for (const pattern of explicitPatterns) {
+    const match = pattern.exec(text);
+    if (match?.[1]) {
+      const normalized = normalizeDateToSlovenian(match[1]);
+      if (normalized) return normalized;
+    }
+  }
+
+  // Generičen "Datum <datum>" brez oznak prejema/zapadlosti/roka
+  const genericDatumMatch = new RegExp(
+    `\\bDatum\\s+(?!prejema\\b|zapadlosti\\b|valute\\b|plačila\\b|placila\\b|roka\\b|opravljene\\b)${DATE_VALUE_TOKEN}`,
+    "i"
+  ).exec(text);
+  if (genericDatumMatch?.[1]) {
+    const normalized = normalizeDateToSlovenian(genericDatumMatch[1]);
+    if (normalized) return normalized;
+  }
+
+  // Za I_RAČUN uporabimo datum opravljene storitve samo, če je to edini datum izdaje
+  if (vrsta === "I_RAČUN") {
+    const serviceDateMatch = new RegExp(
+      `\\bDatum\\s+opravljene\\s+storitve\\s*:?\\s*${DATE_VALUE_TOKEN}`,
+      "i"
+    ).exec(text);
+    if (serviceDateMatch?.[1]) {
+      const normalized = normalizeDateToSlovenian(serviceDateMatch[1]);
+      if (normalized) return normalized;
+    }
+  }
+
   return null;
 }
 
@@ -263,6 +315,7 @@ export function extractWithMockAdapter({
     ? "POŠTA"
     : detectDocumentType(trimmedText, fileName, matchedCompany);
   const datumPrejema = extractSlovenianDate(trimmedText);
+  const datumDokumenta = extractDocumentDate(trimmedText, vrstaDokumenta);
   const invoiceNumber = extractInvoiceNumber(trimmedText, vrstaDokumenta);
 
   const valuta: ValutaDokumenta =
@@ -319,6 +372,7 @@ export function extractWithMockAdapter({
 
   const raw: AiRawExtraction = {
     datumPrejema,
+    datumDokumenta,
     vrstaDokumenta,
     podjetje: matchedCompany?.name ?? null,
     stInterneFakture: vrstaDokumenta === "I_RAČUN" ? invoiceNumber : null,

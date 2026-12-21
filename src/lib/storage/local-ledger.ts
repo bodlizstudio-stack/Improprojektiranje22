@@ -13,6 +13,7 @@ export interface LocalDocumentRecord {
   docId: number;
   datumA: string;
   datumPrejema: string;
+  datumDokumenta?: string;
   mesecObracuna: string;
   vrstaDokumenta: DocumentMetadata["vrstaDokumenta"];
   podjetje: string;
@@ -97,6 +98,12 @@ export async function readLedger(
     const documents = Array.isArray(parsed.documents)
       ? parsed.documents.map((doc) => ({
           ...doc,
+          datumDokumenta:
+            typeof doc.datumDokumenta === "string"
+              ? doc.datumDokumenta
+              : typeof (doc as { datumIzdaje?: unknown }).datumIzdaje === "string"
+              ? String((doc as { datumIzdaje?: unknown }).datumIzdaje)
+              : "",
           valuta: normalizeCurrencyCode(doc.valuta),
         }))
       : [];
@@ -233,6 +240,7 @@ export async function upsertLocalDocument(
       docId: input.metadata.id,
       datumA: input.metadata.datumA,
       datumPrejema: input.metadata.datumPrejema,
+      datumDokumenta: input.metadata.datumDokumenta ?? "",
       mesecObracuna: input.metadata.mesecObracuna,
       vrstaDokumenta: input.metadata.vrstaDokumenta,
       podjetje: input.metadata.podjetje,

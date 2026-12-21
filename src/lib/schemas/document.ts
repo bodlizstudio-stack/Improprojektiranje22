@@ -907,6 +907,44 @@ export function isoDateToSlovenianDate(isoDate: string): string {
 }
 
 /**
+ * Normalizira različne zapise datuma (D.M.LLLL, D. M. LLLL, DD.MM.LL, LLLL-MM-DD, DD/MM/LLLL)
+ * v strogi slovenski zapis DD.MM.LLLL z vodilnimi ničlami. Če datum ni veljaven, vrne prazen niz "".
+ */
+export function normalizeDateToSlovenian(raw?: string | null): string {
+  if (!raw) return "";
+  const trimmed = raw.trim();
+  if (!trimmed) return "";
+  if (isValidSlovenianDate(trimmed)) return trimmed;
+
+  const iso = isoDateToSlovenianDate(trimmed);
+  if (iso) return iso;
+
+  const dmyDot = /^(\d{1,2})\.\s*(\d{1,2})\.\s*(\d{2}|\d{4})\.?$/.exec(trimmed);
+  if (dmyDot) {
+    const rawYear = dmyDot[3]!;
+    const fullYear =
+      rawYear.length === 2
+        ? String(Number(rawYear) <= 50 ? 2000 + Number(rawYear) : 1900 + Number(rawYear))
+        : rawYear;
+    const candidate = `${dmyDot[1]!.padStart(2, "0")}.${dmyDot[2]!.padStart(2, "0")}.${fullYear}`;
+    return isValidSlovenianDate(candidate) ? candidate : "";
+  }
+
+  const dmySlash = /^(\d{1,2})[\/-](\d{1,2})[\/-](\d{2}|\d{4})$/.exec(trimmed);
+  if (dmySlash) {
+    const rawYear = dmySlash[3]!;
+    const fullYear =
+      rawYear.length === 2
+        ? String(Number(rawYear) <= 50 ? 2000 + Number(rawYear) : 1900 + Number(rawYear))
+        : rawYear;
+    const candidate = `${dmySlash[1]!.padStart(2, "0")}.${dmySlash[2]!.padStart(2, "0")}.${fullYear}`;
+    return isValidSlovenianDate(candidate) ? candidate : "";
+  }
+
+  return "";
+}
+
+/**
  * Vrne današnji lokalni datum v ISO obliki LLLL-MM-DD.
  */
 export function getTodayIsoDate(): string {
@@ -1016,6 +1054,10 @@ export function isInvoiceType(vrsta: VrstaDokumenta): boolean {
   return vrsta === "P_RAČUN" || vrsta === "I_RAČUN";
 }
 
+export function isOutgoingDocumentType(vrsta: VrstaDokumenta): boolean {
+  return vrsta === "I_RAČUN" || vrsta === "DOPIS";
+}
+
 /**
  * Skrajša opis storitve/zadeve na največ maxLength znakov (privzeto 65) v VELIKIH TISKANIH ČRKAH
  * ter prepreči rezanje sredi besede, kadar je to mogoče.
@@ -1046,6 +1088,13 @@ export const DocumentMetadataSchema = z
       .trim()
       .refine(isValidSlovenianDate, {
         message: "Datum prejema mora biti v veljavni obliki DD.MM.LLLL.",
+      }),
+    datumDokumenta: z
+      .string()
+      .trim()
+      .default("")
+      .refine((v) => !v || isValidSlovenianDate(v), {
+        message: "Datum dokumenta mora biti v veljavni obliki DD.MM.LLLL.",
       }),
     mesecObracuna: z.string().trim(),
     vrstaDokumenta: z.enum(VRSTE_DOKUMENTOV, {
@@ -1170,6 +1219,7 @@ export const FILENAME_TEMPLATE_TOKENS: readonly FilenameTemplateTokenInfo[] = [
   { token: "{PODJETJE}", label: "Podjetje", example: "INPRO GROUP D.O.O." },
   { token: "{SIFRA}", label: "Šifra podjetja", example: "2" },
   { token: "{DATUM}", label: "Datum prejema", example: "12.11.2026" },
+  { token: "{DATUM_DOKUMENTA}", label: "Datum dokumenta / izdaje", example: "10.11.2026" },
   { token: "{DATUM_A}", label: "Datum (ISO)", example: "2026-11-12" },
   { token: "{MESEC}", label: "Mesec obračuna", example: "1.11.2026" },
   { token: "{PLACANO}", label: "Plačano", example: "plačano" },
@@ -1204,7 +1254,8 @@ function normalizeOutputExtension(ext?: string | null): string {
 /**
  * Deterministično sestavi ime datoteke po strogem pravilu podjetja INPRO GROUP
  * ali po izbirni predlogi po meri, kadar je ta aktivna:
- * {ID}_{VRSTA_DOK}_{ST_FAKTURE}_{NASLOVNIK}_{VRSTA_STORITVE}_{ZNESEK} {VALUTA}_{PODJETJE}_prejeto dne {DATUM}.pdf
+ * - Izhodni (I_RAČUN, DOPIS): ..._izdano dne {datumDokumenta || datumPrejema}.{ext}
+ * - Vhodni (P_RAČUN, POŠTA): ..._prejeto dne {datumPrejema}.{ext}
  */
 export function generateDocumentFilename(
   doc: {
@@ -1221,6 +1272,7 @@ export function generateDocumentFilename(
     podjetje: string;
     sifraPodjetja?: string;
     datumPrejema: string;
+    datumDokumenta?: string;
     datumA?: string;
     mesecObracuna?: string;
     placano?: string;
@@ -1256,10 +1308,16 @@ export function generateDocumentFilename(
 
   const podjetjePart = sanitizeFilenameSegment(doc.podjetje || "");
   const datumPart = sanitizeFilenameSegment(doc.datumPrejema || "");
+  const datumDokumentaPart = sanitizeFilenameSegment(doc.datumDokumenta || "");
 
   const customTemplate = options?.customTemplate?.trim();
   if (!customTemplate) {
-    const baseName = `${idPart}_${vrstaPart}_${invoicePart}_${naslovnikPart}_${storitevPart}_${amountWithCurrency}_${podjetjePart}_prejeto dne ${datumPart}`;
+    const outgoing = isOutgoingDocumentType(doc.vrstaDokumenta);
+    const dateLabel = outgoing ? "izdano dne" : "prejeto dne";
+    const resolvedDatePart = outgoing
+      ? datumDokumentaPart || datumPart
+      : datumPart;
+    const baseName = `${idPart}_${vrstaPart}_${invoicePart}_${naslovnikPart}_${storitevPart}_${amountWithCurrency}_${podjetjePart}_${dateLabel} ${resolvedDatePart}`;
     return `${baseName}${outputExt}`;
   }
 
@@ -1306,6 +1364,8 @@ export function generateDocumentFilename(
     SIFRA_PODJETJA: sifraPart,
     DATUM: datumPart,
     DATUM_PREJEMA: datumPart,
+    DATUM_DOKUMENTA: datumDokumentaPart,
+    DATUM_IZDAJE: datumDokumentaPart,
     DATUM_A: datumAPart,
     DATUM_ISO: datumAPart,
     MESEC: mesecPart,
@@ -1348,6 +1408,7 @@ export function generateDocumentFilename(
 
 export const UNCERTAIN_FIELD_NAMES = [
   "datumPrejema",
+  "datumDokumenta",
   "vrstaDokumenta",
   "podjetje",
   "sifraPodjetja",
@@ -1370,6 +1431,7 @@ export type UncertainFieldName = (typeof UNCERTAIN_FIELD_NAMES)[number];
  */
 export const AiRawExtractionSchema = z.object({
   datumPrejema: z.string().max(200).nullable().optional(),
+  datumDokumenta: z.string().max(200).nullable().optional(),
   vrstaDokumenta: z.enum(VRSTE_DOKUMENTOV).nullable().optional(),
   podjetje: z.string().max(200).nullable().optional(),
   stInterneFakture: z.string().max(200).nullable().optional(),
@@ -1419,6 +1481,7 @@ export const ExportZipDraftDocumentSchema = z.object({
     .min(1, "ID mora biti pozitiven."),
   datumA: z.string().trim().default(""),
   datumPrejema: z.string().trim().default(""),
+  datumDokumenta: z.string().trim().default(""),
   mesecObracuna: z.string().trim().default(""),
   vrstaDokumenta: z.enum(VRSTE_DOKUMENTOV).default("POŠTA"),
   podjetje: z.string().trim().max(120).default("INPRO GROUP D.O.O."),

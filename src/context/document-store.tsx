@@ -142,6 +142,10 @@ export interface LinkedExcelState {
   existingRows: number;
   maxId: number | null;
   nextId: number;
+  hasIssueDateColumn?: boolean;
+  issueDateColumnHeader?: string | null;
+  issueDateColumnLetter?: string | null;
+  willAddIssueDateColumn?: boolean;
 }
 
 export interface WorkspaceDocument {
@@ -198,6 +202,7 @@ const FILENAME_RULE_STORAGE_KEY = "inpro22_filename_rule_v1";
 
 const DEFAULT_CONFIDENCE: FieldConfidenceMap = {
   datumPrejema: "medium",
+  datumDokumenta: "medium",
   mesecObracuna: "medium",
   vrstaDokumenta: "medium",
   podjetje: "medium",
@@ -653,6 +658,7 @@ export function DocumentStoreProvider({
               docId: number;
               datumA: string;
               datumPrejema: string;
+              datumDokumenta?: string;
               mesecObracuna: string;
               vrstaDokumenta: DocumentMetadata["vrstaDokumenta"];
               podjetje: string;
@@ -683,6 +689,7 @@ export function DocumentStoreProvider({
               id: rec.docId,
               datumA: rec.datumA,
               datumPrejema: rec.datumPrejema,
+              datumDokumenta: rec.datumDokumenta ?? "",
               mesecObracuna: rec.mesecObracuna,
               vrstaDokumenta: rec.vrstaDokumenta,
               podjetje: rec.podjetje,
@@ -704,6 +711,7 @@ export function DocumentStoreProvider({
             },
             confidence: {
               datumPrejema: "high",
+              datumDokumenta: "high",
               mesecObracuna: "high",
               vrstaDokumenta: "high",
               podjetje: "high",
@@ -772,6 +780,7 @@ export function DocumentStoreProvider({
         metadata: {
           ...rec.metadata,
           id: rec.docId,
+          datumDokumenta: rec.metadata.datumDokumenta ?? "",
           valuta: normalizeCurrencyCode(rec.metadata.valuta),
           fileExtension:
             rec.metadata.fileExtension ||
@@ -780,6 +789,7 @@ export function DocumentStoreProvider({
         },
         confidence: {
           datumPrejema: "high",
+          datumDokumenta: "high",
           mesecObracuna: "high",
           vrstaDokumenta: "high",
           podjetje: "high",
@@ -1305,6 +1315,10 @@ export function DocumentStoreProvider({
           existingRows?: number;
           maxId?: number | null;
           nextId?: number;
+          hasIssueDateColumn?: boolean;
+          issueDateColumnHeader?: string | null;
+          issueDateColumnLetter?: string | null;
+          willAddIssueDateColumn?: boolean;
         };
 
         if (!response.ok || typeof payload.nextId !== "number") {
@@ -1322,6 +1336,10 @@ export function DocumentStoreProvider({
           existingRows: payload.existingRows ?? 0,
           maxId: payload.maxId ?? null,
           nextId,
+          hasIssueDateColumn: Boolean(payload.hasIssueDateColumn),
+          issueDateColumnHeader: payload.issueDateColumnHeader ?? "DATUM DOKUMENTA",
+          issueDateColumnLetter: payload.issueDateColumnLetter ?? "R",
+          willAddIssueDateColumn: payload.willAddIssueDateColumn ?? true,
         });
 
         setStartingId(nextId);
@@ -1559,6 +1577,8 @@ export function DocumentStoreProvider({
                   ...doc.metadata,
                   ...result.fields,
                   ...syncedDates,
+                  datumDokumenta:
+                    result.fields.datumDokumenta ?? doc.metadata.datumDokumenta ?? "",
                   id: doc.metadata.id,
                 };
 
@@ -1937,6 +1957,7 @@ export function DocumentStoreProvider({
             id: assignedId,
             datumA: initialDates.datumA,
             datumPrejema: initialDates.datumPrejema,
+            datumDokumenta: "",
             mesecObracuna: initialDates.mesecObracuna,
             vrstaDokumenta: "POŠTA",
             podjetje: defaultCompany.name,
@@ -2643,6 +2664,7 @@ export function DocumentStoreProvider({
       const nextConfidence: FieldConfidenceMap = {
         ...target.confidence,
         datumPrejema: "high",
+        datumDokumenta: validMeta.datumDokumenta ? "high" : "medium",
         mesecObracuna: "high",
         vrstaDokumenta: "high",
         podjetje: "high",

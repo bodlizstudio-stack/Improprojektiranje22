@@ -6,7 +6,7 @@ Set fso = CreateObject("Scripting.FileSystemObject")
 
 scriptDir = fso.GetParentFolderName(WScript.ScriptFullName)
 batPath = fso.BuildPath(scriptDir, "start-server.bat")
-url = "http://localhost:3000"
+url = "http://localhost:7000"
 
 Function IsServerUp(targetUrl)
   On Error Resume Next

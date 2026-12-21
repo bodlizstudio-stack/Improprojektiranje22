@@ -33,6 +33,7 @@ import {
   getCurrencySymbol,
   isGenericHandwritingDescription,
   isInvoiceType,
+  isOutgoingDocumentType,
   isOwnCompanyName,
   isValidSlovenianDate,
   normalizeCurrencyCode,
@@ -131,10 +132,13 @@ export function MetadataEditor() {
   const isConfirmedLocked = isConfirmed && !isConfirmedEditing;
   const meta = isConfirmedEditing ? confirmedDraft : selectedDocument.metadata;
   const isInvoice = isInvoiceType(meta.vrstaDokumenta);
+  const isOutgoing = isOutgoingDocumentType(meta.vrstaDokumenta);
   const currencyCode = normalizeCurrencyCode(meta.valuta);
   const currencySymbol = getCurrencySymbol(currencyCode);
   const mathCheck = checkInvoiceMath(meta.neto, meta.ddv, meta.bruto);
   const dateValid = isValidSlovenianDate(meta.datumPrejema);
+  const documentDateValid =
+    !meta.datumDokumenta || isValidSlovenianDate(meta.datumDokumenta);
   const naslovnikIsOwnCompany = isOwnCompanyName(meta.naslovnik, companies);
   const suspiciousYear = findSuspiciousYearInDescription(
     meta.vrstaStoritve,
@@ -152,6 +156,7 @@ export function MetadataEditor() {
     if (field === "datumA") return !dateValid;
     if (field === "fileExtension") return false;
     if (field === "datumPrejema" && !dateValid) return true;
+    if (field === "datumDokumenta" && !documentDateValid) return true;
     if (field === "naslovnik" && naslovnikIsOwnCompany) return true;
     if (
       field === "vrstaStoritve" &&
@@ -625,8 +630,8 @@ export function MetadataEditor() {
           </div>
         )}
 
-        {/* Vrstica 1: ID + Datum + Mesec */}
-        <div className="grid grid-cols-3 gap-2.5">
+        {/* Vrstica 1: ID + Datum prejema + Datum izdaje + Mesec */}
+        <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-4">
           <div>
             <FieldLabel htmlFor="meta-id" label="ID" field="id" />
             <input
@@ -662,6 +667,34 @@ export function MetadataEditor() {
                 })
               }
               className={inputClass("datumPrejema", "font-mono")}
+            />
+          </div>
+
+          <div>
+            <FieldLabel
+              htmlFor="meta-datum-dokumenta"
+              label={
+                isOutgoing ? "Izdano dne (datum izdaje)" : "Datum dokumenta"
+              }
+              field="datumDokumenta"
+            />
+            <input
+              id="meta-datum-dokumenta"
+              type="text"
+              disabled={isConfirmedLocked}
+              value={meta.datumDokumenta ?? ""}
+              placeholder="DD.MM.LLLL"
+              title={
+                isOutgoing
+                  ? "Datum izdaje izhodnega dokumenta (v imenu datoteke: _izdano dne DD.MM.LLLL; v Excelu: DATUM DOKUMENTA)"
+                  : "Datum dokumenta oz. izdaje (v Excelu: DATUM DOKUMENTA)"
+              }
+              onChange={(e) =>
+                applyFieldPatch({
+                  datumDokumenta: e.target.value,
+                })
+              }
+              className={inputClass("datumDokumenta", "font-mono")}
             />
           </div>
 

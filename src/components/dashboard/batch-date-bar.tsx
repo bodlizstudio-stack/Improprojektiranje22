@@ -179,9 +179,27 @@ export function BatchDateBar() {
               <>
               <div className="inline-flex items-center gap-1.5 rounded-md border border-emerald-200/80 bg-emerald-50/70 px-2 py-1 text-[11px] font-medium text-emerald-800 dark:border-emerald-900/60 dark:bg-emerald-950/35 dark:text-emerald-300">
                 <FileSpreadsheet className="h-3.5 w-3.5 shrink-0" />
-                <span className="max-w-[180px] truncate" title={linkedExcel.fileName}>
+                <span
+                  className="max-w-[260px] truncate"
+                  title={
+                    linkedExcel.issueDateColumnLetter
+                      ? `${linkedExcel.fileName} — ${
+                          linkedExcel.willAddIssueDateColumn
+                            ? `Dodan bo nov stolpec ${linkedExcel.issueDateColumnHeader || "DATUM DOKUMENTA"} (${linkedExcel.issueDateColumnLetter})`
+                            : `Stolpec ${linkedExcel.issueDateColumnHeader || "DATUM DOKUMENTA"} najden (${linkedExcel.issueDateColumnLetter})`
+                        }`
+                      : linkedExcel.fileName
+                  }
+                >
                   {linkedExcel.existingRows} vrstic · ID{" "}
                   <strong className="font-mono">{linkedExcel.nextId}</strong>
+                  {linkedExcel.issueDateColumnLetter && (
+                    <span className="ml-1 font-mono text-[10px] opacity-85">
+                      {linkedExcel.willAddIssueDateColumn
+                        ? `· +${linkedExcel.issueDateColumnLetter}`
+                        : `· ${linkedExcel.issueDateColumnLetter}`}
+                    </span>
+                  )}
                 </span>
                 <button
                   type="button"

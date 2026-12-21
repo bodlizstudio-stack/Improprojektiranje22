@@ -161,6 +161,7 @@ export async function POST(request: NextRequest) {
     return NextResponse.json({
       fields: {
         datumPrejema: "",
+        datumDokumenta: "",
         mesecObracuna: "",
         vrstaDokumenta: "POŠTA",
         podjetje: defaultCompany?.name ?? "INPRO GROUP D.O.O.",
@@ -178,6 +179,7 @@ export async function POST(request: NextRequest) {
       },
       confidence: {
         datumPrejema: "low",
+        datumDokumenta: "medium",
         mesecObracuna: "low",
         vrstaDokumenta: "high",
         podjetje: "high",
@@ -230,6 +232,7 @@ export async function POST(request: NextRequest) {
       return NextResponse.json({
         fields: {
           datumPrejema: "",
+          datumDokumenta: "",
           mesecObracuna: "",
           vrstaDokumenta: "POŠTA",
           podjetje: defaultCompany?.name ?? "INPRO GROUP D.O.O.",
@@ -247,6 +250,7 @@ export async function POST(request: NextRequest) {
         },
         confidence: {
           datumPrejema: "low",
+          datumDokumenta: "medium",
           mesecObracuna: "low",
           vrstaDokumenta: "high",
           podjetje: "high",

@@ -28,12 +28,22 @@ import {
 import {
   buildDocumentRowValues,
   buildExcelWorkbook,
+  detectHeaderRowInSheet,
+  DOCUMENT_DATE_COLUMN_HEADER,
+  DOCUMENT_DATE_NUM_FMT,
   ensureExcelColumnWidths,
+  ensureIssueDateColumnInSheet,
+  EXCEL_COLUMNS,
   EXCEL_EUR_NUM_FMT,
   EXCEL_USD_NUM_FMT,
+  excelColumnNumberToLetter,
+  findIdColumnNumber,
+  findLastDataRowNumber,
+  inspectIssueDateColumn,
   resolveAmountNumFmt,
   sanitizeExcelCellText,
   styleDataRow,
+  writeIssueDateToCell,
 } from "../src/lib/excel-export";
 import { extractWithMockAdapter } from "../src/lib/ai/mock-adapter";
 import { parseNamingRuleLocally } from "../src/lib/ai/naming-rule";
@@ -210,7 +220,7 @@ async function run() {
   });
   assert.equal(
     dopisName,
-    "70002_DOPIS__OBČINA LJUBLJANA_DOPOLNITEV VLOGE ZA ODMERO KOMUNALNEGA PRISPEVKA, TOMAŽ ZUPAN_ EUR_INOVATIVNO PROJEKTIRANJE 22_prejeto dne 14.11.2026.pdf"
+    "70002_DOPIS__OBČINA LJUBLJANA_DOPOLNITEV VLOGE ZA ODMERO KOMUNALNEGA PRISPEVKA, TOMAŽ ZUPAN_ EUR_INOVATIVNO PROJEKTIRANJE 22_izdano dne 14.11.2026.pdf"
   );
 
   console.log("3. Preverjanje Zod sheme in matematične kontrole...");
@@ -440,6 +450,7 @@ async function run() {
           id: 70001,
           datumA: "2026-11-26",
           datumPrejema: "26.11.2026",
+          datumDokumenta: "",
           mesecObracuna: "1.11.2026",
           vrstaDokumenta: "P_RAČUN",
           podjetje: "INPRO GROUP D.O.O.",
@@ -796,6 +807,7 @@ async function run() {
           id: 70500,
           datumA: "2026-11-27",
           datumPrejema: "27.11.2026",
+          datumDokumenta: "",
           mesecObracuna: "1.11.2026",
           vrstaDokumenta: "POŠTA",
           podjetje: "INPRO GROUP D.O.O.",
@@ -824,6 +836,7 @@ async function run() {
           id: 70501,
           datumA: "2026-11-27",
           datumPrejema: "27.11.2026",
+          datumDokumenta: "",
           mesecObracuna: "1.11.2026",
           vrstaDokumenta: "POŠTA",
           podjetje: "INPRO GROUP D.O.O.",
@@ -1675,6 +1688,7 @@ async function run() {
       id: 70001,
       datumA: "2026-11-16",
       datumPrejema: "16.11.2026",
+      datumDokumenta: "",
       mesecObracuna: "1.11.2026",
       vrstaDokumenta: "P_RAČUN",
       podjetje: "INPRO GROUP D.O.O.",
@@ -1695,6 +1709,7 @@ async function run() {
       id: 70002,
       datumA: "2026-11-16",
       datumPrejema: "16.11.2026",
+      datumDokumenta: "",
       mesecObracuna: "1.11.2026",
       vrstaDokumenta: "POŠTA",
       podjetje: "INPRO GROUP D.O.O.",
@@ -1719,7 +1734,7 @@ async function run() {
     (exportedSheet.getColumn(7).width ?? 0) >= 22,
     "Stolpec G (ŠT DOB. FAKTURE) mora imeti širino >= 22"
   );
-  assert.equal(exportedSheet.autoFilter, "A1:Q3");
+  assert.equal(exportedSheet.autoFilter, "A1:R3");
 
   console.log(
     "23. Preverjanje ', EMAIL' pri dolgih opisih, podčrtajev '_', šifre ČOLN, širine stolpca G in naknadnega urejanja..."
@@ -1845,6 +1860,7 @@ async function run() {
       id: 70099,
       datumA: "2026-11-10",
       datumPrejema: "10.11.2026",
+      datumDokumenta: "",
       mesecObracuna: "1.11.2026",
       vrstaDokumenta: "P_RAČUN",
       podjetje: "INPRO GROUP D.O.O.",
@@ -2409,6 +2425,7 @@ async function run() {
     id: 70999,
     datumA: "2026-12-08",
     datumPrejema: "08.12.2026",
+    datumDokumenta: "",
     mesecObracuna: "1.12.2026",
     vrstaDokumenta: "POŠTA",
     podjetje: "INPRO GROUP D.O.O.",
@@ -2890,6 +2907,208 @@ async function run() {
   } finally {
     await fs.unlink(tmpUsdLedgerPath).catch(() => {});
   }
+
+  console.log("31. Preverjanje zaznave datuma dokumenta, ločevanja prejeto/izdano dne in novega Excel stolpca (UTC Date)...");
+  const issuedInvoiceResult = extractWithMockAdapter({
+    text: [
+      "Dobavitelj: ROLTEK d.o.o.",
+      "Kupec: INPRO GROUP d.o.o.",
+      "Račun št.: 2026-1055",
+      "Datum izdaje: 03.12.2026",
+      "Datum zapadlosti: 18.12.2026",
+      "Datum prejema: 15.12.2026",
+      "Osnova za DDV: 100,00 EUR",
+      "DDV 22%: 22,00 EUR",
+      "Skupaj za plačilo: 122,00 EUR",
+    ].join("\n"),
+    fileName: "roltek_racun.pdf",
+    companies: DEFAULT_COMPANIES,
+  });
+  assert.equal(issuedInvoiceResult.fields.datumDokumenta, "03.12.2026");
+  assert.equal(issuedInvoiceResult.confidence.datumDokumenta, "high");
+
+  const shortYearInvoiceResult = extractWithMockAdapter({
+    text: [
+      "IZDANI RAČUN",
+      "INPRO GROUP d.o.o.",
+      "Datum izdaje: 19.12.26",
+      "Rok plačila: 31.12.26",
+      "Skupaj za plačilo: 100,00 EUR",
+    ].join("\n"),
+    fileName: "izdani_19.pdf",
+    companies: DEFAULT_COMPANIES,
+  });
+  assert.equal(shortYearInvoiceResult.fields.datumDokumenta, "19.12.2026");
+
+  const englishInvoiceResult = extractWithMockAdapter({
+    text: [
+      "Invoice Date: 2026-12-05",
+      "Due Date: 2026-12-30",
+      "Subtotal: $100.00",
+      "VAT: $0.00",
+      "Total: $100.00 USD",
+    ].join("\n"),
+    fileName: "us_invoice.pdf",
+    companies: DEFAULT_COMPANIES,
+  });
+  assert.equal(englishInvoiceResult.fields.datumDokumenta, "05.12.2026");
+
+  const dopisIssueResult = extractWithMockAdapter({
+    text: [
+      "UPRAVNA ENOTA DOMŽALE",
+      "Ljubljana, dne 7. 12. 2026",
+      "Zadeva: Dopolnitev vloge, Anton Glavač",
+    ].join("\n"),
+    fileName: "dopis_ue.pdf",
+    companies: DEFAULT_COMPANIES,
+  });
+  assert.equal(dopisIssueResult.fields.datumDokumenta, "07.12.2026");
+
+  // 31.a Dinamične končnice _izdano dne vs _prejeto dne + neodvisnost datumA / mesecObracuna
+  const outgoingInvoiceDoc: DocumentMetadata = DocumentMetadataSchema.parse({
+    id: 70507,
+    datumA: computeDatumA("21.12.2026"),
+    datumPrejema: "21.12.2026",
+    datumDokumenta: "19.12.2026",
+    mesecObracuna: computeMesecObracuna("21.12.2026"),
+    vrstaDokumenta: "I_RAČUN",
+    podjetje: "INPRO GROUP D.O.O.",
+    sifraPodjetja: "6",
+    stInterneFakture: "RA26-00312",
+    stDobaviteljeveFakture: "",
+    naslovnik: "STAVBENIK CELJE",
+    vrstaStoritve: "",
+    neto: 2800,
+    ddv: 616,
+    bruto: 3416,
+    valuta: "EUR",
+    placano: "",
+    zalozenaSredstva: "",
+  });
+  assert.equal(
+    generateDocumentFilename(outgoingInvoiceDoc),
+    "70507_I_RAČUN_RA26-00312_STAVBENIK CELJE__3416 EUR_INPRO GROUP D.O.O._izdano dne 19.12.2026.pdf"
+  );
+  assert.equal(outgoingInvoiceDoc.datumA, "2026-12-21");
+  assert.equal(outgoingInvoiceDoc.mesecObracuna, "1.12.2026");
+
+  // DOPIS brez datumDokumenta -> pade nazaj na datumPrejema z oznako _izdano dne
+  const dopisNoDocDate = generateDocumentFilename({
+    id: 70508,
+    vrstaDokumenta: "DOPIS",
+    naslovnik: "UE DOMŽALE",
+    vrstaStoritve: "DOPOLNITEV VLOGE",
+    podjetje: "INPRO GROUP D.O.O.",
+    datumPrejema: "21.12.2026",
+    datumDokumenta: "",
+  });
+  assert.ok(
+    dopisNoDocDate.endsWith("_izdano dne 21.12.2026.pdf"),
+    `Pričakovano _izdano dne 21.12.2026.pdf, dobljeno: ${dopisNoDocDate}`
+  );
+
+  // P_RAČUN in POŠTA -> ohranita _prejeto dne {datumPrejema}
+  const incomingInvoiceName = generateDocumentFilename({
+    id: 70509,
+    vrstaDokumenta: "P_RAČUN",
+    stDobaviteljeveFakture: "P-100",
+    naslovnik: "ROLTEK",
+    vrstaStoritve: "",
+    bruto: 122,
+    podjetje: "INPRO GROUP D.O.O.",
+    datumPrejema: "21.12.2026",
+    datumDokumenta: "19.12.2026",
+  });
+  assert.ok(
+    incomingInvoiceName.endsWith("_prejeto dne 21.12.2026.pdf"),
+    `Pričakovano _prejeto dne 21.12.2026.pdf, dobljeno: ${incomingInvoiceName}`
+  );
+  const incomingMailName = generateDocumentFilename({
+    id: 70510,
+    vrstaDokumenta: "POŠTA",
+    naslovnik: "OBČINA VODICE",
+    vrstaStoritve: "ODLOČBA",
+    podjetje: "INPRO GROUP D.O.O.",
+    datumPrejema: "21.12.2026",
+    datumDokumenta: "19.12.2026",
+  });
+  assert.ok(
+    incomingMailName.endsWith("_prejeto dne 21.12.2026.pdf"),
+    `Pričakovano _prejeto dne 21.12.2026.pdf, dobljeno: ${incomingMailName}`
+  );
+
+  // Novi Excel izvoz vsebuje 18. stolpec R = DATUM DOKUMENTA kot pravi UTC Date (dd.mm.yyyy)
+  assert.equal(EXCEL_COLUMNS.length, 18);
+  assert.equal(excelColumnNumberToLetter(18), "R");
+  const issueWb = buildExcelWorkbook([outgoingInvoiceDoc]);
+  const issueBuf = await issueWb.xlsx.writeBuffer();
+  const readIssueWb = new ExcelJS.Workbook();
+  await readIssueWb.xlsx.load(issueBuf);
+  const issueSheet = readIssueWb.getWorksheet("Evidenca dokumentov")!;
+  assert.equal(issueSheet.getRow(1).getCell(18).value, DOCUMENT_DATE_COLUMN_HEADER);
+  const readDocDateVal = issueSheet.getRow(2).getCell(18).value;
+  assert.ok(readDocDateVal instanceof Date, "DATUM DOKUMENTA mora biti pravi Excel Date");
+  assert.equal(readDocDateVal.toISOString().slice(0, 10), "2026-12-19");
+  assert.equal(issueSheet.getRow(2).getCell(18).numFmt, DOCUMENT_DATE_NUM_FMT);
+  assert.ok(String(issueSheet.getRow(2).getCell(17).value).endsWith("_izdano dne 19.12.2026.pdf"));
+  assert.equal(issueSheet.autoFilter, "A1:R2");
+
+  // Obstoječi 17-stolpčni Excel (A..Q) samodejno dobi nov stolpec R (DATUM DOKUMENTA) kot pravi UTC Date
+  const legacyWb = new ExcelJS.Workbook();
+  const legacyWs = legacyWb.addWorksheet("Evidenca");
+  legacyWs.addRow(EXCEL_COLUMNS.slice(0, 17).map((c) => c.header));
+  legacyWs.getRow(1).getCell(17).fill = {
+    type: "pattern",
+    pattern: "solid",
+    fgColor: { argb: "FF0F766E" },
+  };
+  const legacySampleValues = buildDocumentRowValues(parsedDefaultCurrencyDoc).slice(0, 17);
+  legacyWs.addRow(legacySampleValues);
+  const legacyHasHeader = detectHeaderRowInSheet(legacyWs);
+  assert.equal(legacyHasHeader, true);
+  assert.equal(findIdColumnNumber(legacyWs, legacyHasHeader), 1);
+  const beforeInspect = inspectIssueDateColumn(legacyWs, legacyHasHeader);
+  assert.equal(beforeInspect.willAddColumn, true);
+  assert.equal(beforeInspect.targetColumnNumber, 18);
+  assert.equal(beforeInspect.targetColumnLetter, "R");
+  const ensured = ensureIssueDateColumnInSheet(legacyWs, legacyHasHeader);
+  assert.equal(ensured.added, true);
+  assert.equal(ensured.columnNumber, 18);
+  assert.equal(legacyWs.getRow(1).getCell(18).value, DOCUMENT_DATE_COLUMN_HEADER);
+  assert.deepEqual(legacyWs.getRow(1).getCell(18).fill, legacyWs.getRow(1).getCell(17).fill);
+  const nextRowIdx = findLastDataRowNumber(legacyWs) + 1;
+  const targetRow = legacyWs.getRow(nextRowIdx);
+  buildDocumentRowValues({ ...parsedDefaultCurrencyDoc, id: 70999, datumDokumenta: "09.12.2026" })
+    .slice(0, 17)
+    .forEach((v, i) => {
+      targetRow.getCell(i + 1).value = v;
+    });
+  writeIssueDateToCell(targetRow.getCell(18), "09.12.2026", legacyWs.getRow(2).getCell(18));
+  assert.equal(targetRow.getCell(1).value, 70999);
+  const legacyDocDateVal = targetRow.getCell(18).value;
+  assert.ok(legacyDocDateVal instanceof Date);
+  assert.equal(legacyDocDateVal.toISOString().slice(0, 10), "2026-12-09");
+  assert.equal(targetRow.getCell(18).numFmt, DOCUMENT_DATE_NUM_FMT);
+
+  // Obstoječi Excel s stolpcem po meri v R in obstoječim "DATUM DOKUMENTA" v S ne podvoji stolpca
+  const customWb = new ExcelJS.Workbook();
+  const customWs = customWb.addWorksheet("Custom");
+  const customHeaders = [...EXCEL_COLUMNS.slice(0, 17).map((c) => c.header), "OPOMBA", "DATUM DOKUMENTA"];
+  customWs.addRow(customHeaders);
+  customWs.addRow([...legacySampleValues, "ostane", new Date(Date.UTC(2026, 11, 1))]);
+  customWs.getRow(2).getCell(19).numFmt = "dd.mm.yyyy";
+  const customInspect = inspectIssueDateColumn(customWs, true);
+  assert.equal(customInspect.willAddColumn, false);
+  assert.equal(customInspect.columnNumber, 19);
+  assert.equal(customInspect.targetColumnLetter, "S");
+  const customEnsured = ensureIssueDateColumnInSheet(customWs, true);
+  assert.equal(customEnsured.added, false);
+  assert.equal(customEnsured.columnNumber, 19);
+  const customDateCell = customWs.getRow(3).getCell(19);
+  writeIssueDateToCell(customDateCell, "10.12.2026", customWs.getRow(2).getCell(19));
+  assert.ok(customDateCell.value instanceof Date);
+  assert.equal(customDateCell.value.toISOString().slice(0, 10), "2026-12-10");
+  assert.equal(customDateCell.numFmt, "dd.mm.yyyy");
 
   console.log("VSI TESTI OSNOVNE LOGIKE SO USPEŠNO OPRAVLJENI!");
 }

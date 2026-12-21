@@ -21,6 +21,7 @@ import {
   MAIN_COMPANY_CODE,
   isValidSlovenianDate,
   normalizeCurrencyCode,
+  normalizeDateToSlovenian,
   normalizeDatesInDescription,
   OWN_COMPANY_RECIPIENT_WARNING,
   truncateServiceDescription,
@@ -145,8 +146,10 @@ export function normalizeRawExtractionToResult(
   const company = matchedCompany ?? fallbackCompany;
 
   const rawDate = raw.datumPrejema?.trim() ?? "";
-  const validDate = isValidSlovenianDate(rawDate);
-  const datumPrejema = validDate ? rawDate : getTodaySlovenianDate();
+  const normalizedReceiptDate = normalizeDateToSlovenian(rawDate);
+  const validDate = Boolean(normalizedReceiptDate);
+  const datumPrejema = validDate ? normalizedReceiptDate : getTodaySlovenianDate();
+  const datumDokumenta = normalizeDateToSlovenian(raw.datumDokumenta);
   const mesecObracuna = computeMesecObracuna(datumPrejema);
 
   const invoiceDoc = isInvoiceType(vrstaDokumenta);
@@ -184,6 +187,7 @@ export function normalizeRawExtractionToResult(
 
   const fields: ExtractedFieldsDraft = {
     datumPrejema,
+    datumDokumenta,
     mesecObracuna,
     vrstaDokumenta,
     podjetje: company.name,
@@ -213,6 +217,7 @@ export function normalizeRawExtractionToResult(
 
   const confidence: FieldConfidenceMap = {
     datumPrejema: validDate ? "high" : "low",
+    datumDokumenta: datumDokumenta ? "high" : "medium",
     mesecObracuna: validDate ? "high" : "medium",
     vrstaDokumenta: raw.vrstaDokumenta ? "high" : "low",
     podjetje: matchedCompany ? "high" : "low",

@@ -113,6 +113,15 @@ export function ExcelLinkBar({
             <span>
               Povezan Excel: {linkedExcel.existingRows} obstoječih vrstic, naslednji ID:{" "}
               <strong className="font-mono">{linkedExcel.nextId}</strong>
+              {linkedExcel.issueDateColumnLetter && (
+                <>
+                  {" "}
+                  ·{" "}
+                  {linkedExcel.willAddIssueDateColumn
+                    ? `Nov stolpec: ${linkedExcel.issueDateColumnHeader || "DATUM DOKUMENTA"} (${linkedExcel.issueDateColumnLetter})`
+                    : `Stolpec: ${linkedExcel.issueDateColumnHeader || "DATUM DOKUMENTA"} (${linkedExcel.issueDateColumnLetter})`}
+                </>
+              )}
             </span>
           </div>
         )}
@@ -144,6 +153,13 @@ export function ExcelLinkBar({
                     Povezan Excel: {linkedExcel.existingRows} obstoječih vrstic, naslednji ID:{" "}
                     <span className="font-mono">{linkedExcel.nextId}</span>
                   </span>
+                  {linkedExcel.issueDateColumnLetter && (
+                    <span className="inline-flex items-center rounded-md border border-teal-200 bg-teal-50 px-2 py-0.5 text-[11px] font-medium text-teal-800 dark:border-teal-900/60 dark:bg-teal-950/40 dark:text-teal-300">
+                      {linkedExcel.willAddIssueDateColumn
+                        ? `Dodan bo nov stolpec: ${linkedExcel.issueDateColumnHeader || "DATUM DOKUMENTA"} (${linkedExcel.issueDateColumnLetter})`
+                        : `Stolpec najden: ${linkedExcel.issueDateColumnHeader || "DATUM DOKUMENTA"} (${linkedExcel.issueDateColumnLetter})`}
+                    </span>
+                  )}
                 </div>
                 <p className="mt-1 truncate text-[11px] text-slate-500 dark:text-zinc-400">
                   Datoteka: <span className="font-mono">{linkedExcel.fileName}</span> (list: {linkedExcel.sheetName})

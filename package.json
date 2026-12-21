@@ -4,9 +4,9 @@
   "private": true,
   "description": "INPRO GROUP d.o.o. – Sistem za pametno urejanje, razvrščanje in evidenco dokumentacije",
   "scripts": {
-    "dev": "next dev",
+    "dev": "next dev -p 7000",
     "build": "next build",
-    "start": "next start -p 3000",
+    "start": "next start -p 7000",
     "lint": "next lint",
     "typecheck": "tsc --noEmit",
     "hash-password": "node scripts/hash-password.mjs",

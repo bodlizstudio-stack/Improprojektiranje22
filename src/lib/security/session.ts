@@ -74,12 +74,27 @@ export async function createSessionToken(email: string): Promise<string> {
   return `${payloadEncoded}.${signatureEncoded}`;
 }
 
+export function isLocalAuthDisabled(): boolean {
+  return (
+    process.env.VERCEL !== "1" &&
+    process.env.DISABLE_AUTH?.trim().toLowerCase() === "true"
+  );
+}
+
 /**
  * Preveri podpis in veljavnost sejnega žetona. Ob napaki vrne null.
  */
 export async function verifySessionToken(
   token: string | undefined | null
 ): Promise<SessionPayload | null> {
+  if (isLocalAuthDisabled()) {
+    const nowSeconds = Math.floor(Date.now() / 1000);
+    return {
+      sub: process.env.ADMIN_EMAIL?.trim().toLowerCase() || "lokalno@inpro22.si",
+      iat: nowSeconds,
+      exp: nowSeconds + SESSION_TTL_SECONDS,
+    };
+  }
   if (!token || typeof token !== "string") return null;
   const parts = token.split(".");
   if (parts.length !== 2) return null;

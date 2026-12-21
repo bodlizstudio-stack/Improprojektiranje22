@@ -148,6 +148,8 @@ export async function PATCH(
     id: patchObj.id ?? existing.docId,
     datumA: patchObj.datumA ?? existing.datumA,
     datumPrejema: patchObj.datumPrejema ?? existing.datumPrejema,
+    datumDokumenta:
+      patchObj.datumDokumenta ?? existing.datumDokumenta ?? "",
     mesecObracuna: patchObj.mesecObracuna ?? existing.mesecObracuna,
     vrstaDokumenta: patchObj.vrstaDokumenta ?? existing.vrstaDokumenta,
     podjetje: patchPodjetje,
@@ -235,6 +237,7 @@ export async function PATCH(
     docId: validMeta.id,
     datumA,
     datumPrejema: validMeta.datumPrejema,
+    datumDokumenta: validMeta.datumDokumenta ?? "",
     mesecObracuna,
     vrstaDokumenta: validMeta.vrstaDokumenta,
     podjetje: validMeta.podjetje,

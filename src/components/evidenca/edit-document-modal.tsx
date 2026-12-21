@@ -18,6 +18,7 @@ import {
   getCurrencySymbol,
   isGenericHandwritingDescription,
   isInvoiceType,
+  isOutgoingDocumentType,
   isOwnCompanyName,
   isValidSlovenianDate,
   normalizeCurrencyCode,
@@ -65,10 +66,13 @@ export function EditDocumentModal({
   if (!doc || !draft) return null;
 
   const isInvoice = isInvoiceType(draft.vrstaDokumenta);
+  const isOutgoing = isOutgoingDocumentType(draft.vrstaDokumenta);
   const currencyCode = normalizeCurrencyCode(draft.valuta);
   const currencySymbol = getCurrencySymbol(currencyCode);
   const mathCheck = checkInvoiceMath(draft.neto, draft.ddv, draft.bruto);
   const dateValid = isValidSlovenianDate(draft.datumPrejema);
+  const documentDateValid =
+    !draft.datumDokumenta || isValidSlovenianDate(draft.datumDokumenta);
   const naslovnikIsOwnCompany = isOwnCompanyName(draft.naslovnik, companies);
   const suspiciousYear = findSuspiciousYearInDescription(
     draft.vrstaStoritve,
@@ -175,6 +179,15 @@ export function EditDocumentModal({
             </div>
           )}
 
+          {!documentDateValid && (
+            <div className="flex items-start gap-2 rounded-lg border border-amber-300/90 bg-amber-50/90 px-3 py-2 text-[11px] font-semibold text-amber-950 dark:border-amber-700/70 dark:bg-amber-950/45 dark:text-amber-200">
+              <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-600 dark:text-amber-400" />
+              <span>
+                {isOutgoing ? "Izdano dne (datum izdaje)" : "Datum dokumenta"} mora biti v obliki DD.MM.LLLL (ali prazen).
+              </span>
+            </div>
+          )}
+
           {naslovnikIsOwnCompany && (
             <div className="flex items-start gap-2 rounded-lg border border-amber-300/90 bg-amber-50/90 px-3 py-2 text-[11px] font-semibold text-amber-950 dark:border-amber-700/70 dark:bg-amber-950/45 dark:text-amber-200">
               <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-600 dark:text-amber-400" />
@@ -219,7 +232,7 @@ export function EditDocumentModal({
             </div>
           )}
 
-          <div className="grid grid-cols-3 gap-2.5">
+          <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-4">
             <div>
               <label
                 htmlFor="modal-doc-id"
@@ -252,6 +265,23 @@ export function EditDocumentModal({
                 value={draft.datumPrejema}
                 placeholder="12.11.2026"
                 onChange={(e) => patchDraft({ datumPrejema: e.target.value })}
+                className={`${inputBase} font-mono`}
+              />
+            </div>
+
+            <div>
+              <label
+                htmlFor="modal-doc-datum-dokumenta"
+                className="text-[11px] font-medium text-slate-500 dark:text-zinc-400"
+              >
+                {isOutgoing ? "Izdano dne (datum izdaje)" : "Datum dokumenta"}
+              </label>
+              <input
+                id="modal-doc-datum-dokumenta"
+                type="text"
+                value={draft.datumDokumenta ?? ""}
+                placeholder="DD.MM.LLLL"
+                onChange={(e) => patchDraft({ datumDokumenta: e.target.value })}
                 className={`${inputBase} font-mono`}
               />
             </div>

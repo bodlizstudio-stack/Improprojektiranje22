@@ -1,5 +1,13 @@
 import ExcelJS from "exceljs";
 import { NextRequest, NextResponse } from "next/server";
+import {
+  detectHeaderRowInSheet,
+  extractExcelNumericId,
+  findIdColumnNumber,
+  inspectIssueDateColumn,
+  isExcelRowNonEmpty,
+  DOCUMENT_DATE_COLUMN_HEADER,
+} from "@/lib/excel-export";
 import { checkRateLimit, getClientIp } from "@/lib/security/rate-limit";
 import {
   SESSION_COOKIE_NAME,
@@ -9,50 +17,6 @@ import { validateXlsxBuffer } from "@/lib/security/xlsx-validator";
 import { inspectZipArchiveLimits, ZipLimitError } from "@/lib/security/zip-guard";
 
 export const runtime = "nodejs";
-
-function unwrapCellPrimitive(value: ExcelJS.CellValue): unknown {
-  if (value === null || value === undefined) return null;
-  if (typeof value === "object") {
-    if ("result" in value) {
-      return (value as { result?: unknown }).result ?? null;
-    }
-    if ("richText" in value && Array.isArray((value as { richText?: unknown[] }).richText)) {
-      return (value as { richText: Array<{ text?: string }> }).richText
-        .map((part) => part.text ?? "")
-        .join("");
-    }
-    if ("text" in value) {
-      return (value as { text?: unknown }).text ?? null;
-    }
-  }
-  return value;
-}
-
-function extractNumericId(cellValue: ExcelJS.CellValue): number | null {
-  const unwrapped = unwrapCellPrimitive(cellValue);
-  if (typeof unwrapped === "number") {
-    return Number.isInteger(unwrapped) && unwrapped > 0 ? unwrapped : null;
-  }
-  if (typeof unwrapped === "string") {
-    const trimmed = unwrapped.trim();
-    if (/^\d+$/.test(trimmed)) {
-      const parsed = Number(trimmed);
-      return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : null;
-    }
-  }
-  return null;
-}
-
-function isRowNonEmpty(row: ExcelJS.Row): boolean {
-  let hasValue = false;
-  row.eachCell({ includeEmpty: false }, (cell) => {
-    const val = unwrapCellPrimitive(cell.value);
-    if (val !== null && val !== undefined && String(val).trim() !== "") {
-      hasValue = true;
-    }
-  });
-  return hasValue;
-}
 
 export async function POST(request: NextRequest) {
   const token = request.cookies.get(SESSION_COOKIE_NAME)?.value;
@@ -143,19 +107,19 @@ export async function POST(request: NextRequest) {
     );
   }
 
-  const row1 = sheet.getRow(1);
-  const row1HasHeader =
-    isRowNonEmpty(row1) && extractNumericId(row1.getCell(1).value) === null;
+  const row1HasHeader = detectHeaderRowInSheet(sheet);
+  const idColNumber = findIdColumnNumber(sheet, row1HasHeader);
+  const issueDateColInfo = inspectIssueDateColumn(sheet, row1HasHeader);
 
   let existingRows = 0;
   let maxId: number | null = null;
 
   sheet.eachRow({ includeEmpty: false }, (row, rowNumber) => {
-    if (!isRowNonEmpty(row)) return;
+    if (!isExcelRowNonEmpty(row)) return;
     if (rowNumber === 1 && row1HasHeader) return;
 
     existingRows += 1;
-    const candidateId = extractNumericId(row.getCell(1).value);
+    const candidateId = extractExcelNumericId(row.getCell(idColNumber).value);
     if (candidateId !== null && (maxId === null || candidateId > maxId)) {
       maxId = candidateId;
     }
@@ -169,5 +133,12 @@ export async function POST(request: NextRequest) {
     existingRows,
     maxId,
     nextId,
+    headerCount: issueDateColInfo.headerCount,
+    hasIssueDateColumn: !issueDateColInfo.willAddColumn,
+    issueDateColumnHeader:
+      issueDateColInfo.header ?? DOCUMENT_DATE_COLUMN_HEADER,
+    issueDateColumnNumber: issueDateColInfo.targetColumnNumber,
+    issueDateColumnLetter: issueDateColInfo.targetColumnLetter,
+    willAddIssueDateColumn: issueDateColInfo.willAddColumn,
   });
 }
