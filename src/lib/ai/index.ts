@@ -106,6 +106,12 @@ export async function extractDocumentMetadata(
   const shouldUseGemini =
     runtime.mode === "gemini" || (geminiKeyPresent && needsVision);
 
+  if (needsVision && !geminiKeyPresent) {
+    throw new Error(
+      "GEMINI_API_KEY ni nastavljen na strežniku. Skeniranih PDF-jev, slik in rokopisa ni mogoče vizualno prebrati."
+    );
+  }
+
   if (!shouldUseGemini && runtime.mode !== "gemini" && !isImageInput && text.trim().length < 15) {
     return extractWithMockAdapter({ text, fileName, companies });
   }

@@ -3297,6 +3297,30 @@ async function run() {
         apiErrorMessage.includes("Napaka Gemini API"),
       "Uporabnik mora dobiti konkreten razlog napake Gemini"
     );
+
+    delete process.env.GEMINI_API_KEY;
+    process.env.AI_PROVIDER = "mock";
+    let missingKeyMessage = "";
+    try {
+      await extractDocumentMetadata(
+        "",
+        "sken_brez_kljuca.pdf",
+        DEFAULT_COMPANIES,
+        visionPdfBytes,
+        undefined,
+        undefined,
+        true,
+        "application/pdf",
+        true
+      );
+    } catch (err) {
+      missingKeyMessage = err instanceof Error ? err.message : String(err);
+    }
+    assert.ok(
+      missingKeyMessage.includes("GEMINI_API_KEY"),
+      "Brez ključa mora skeniran PDF vrniti jasen razlog, ne mock opozorila"
+    );
+    assert.equal(missingKeyMessage.includes("izbrisljivega besedila"), false);
   } finally {
     globalThis.fetch = originalFetch;
     if (previousAiProvider === undefined) delete process.env.AI_PROVIDER;
