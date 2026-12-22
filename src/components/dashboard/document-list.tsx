@@ -152,7 +152,7 @@ export function DocumentList() {
                     )}
                     {doc.status === "processing" && (
                       <span
-                        title="Čas AI pregleda"
+                        title={doc.processingLabel || "Čas AI pregleda"}
                         className="inline-flex items-center gap-1 rounded bg-sky-100 px-1.5 py-0.5 font-mono text-[9px] font-semibold tabular-nums text-sky-700 dark:bg-sky-950/60 dark:text-sky-300"
                       >
                         <Loader2 className="h-2.5 w-2.5 animate-spin" />
@@ -197,10 +197,16 @@ export function DocumentList() {
 
                 <div className="mt-1 flex items-center justify-between gap-2">
                   <p
-                    title={displayTitle}
+                    title={
+                      doc.status === "processing" && doc.processingLabel
+                        ? doc.processingLabel
+                        : displayTitle
+                    }
                     className="min-w-0 truncate text-xs text-slate-600 dark:text-zinc-300"
                   >
-                    {displayTitle}
+                    {doc.status === "processing" && doc.processingLabel
+                      ? doc.processingLabel
+                      : displayTitle}
                   </p>
                   {doc.metadata.bruto !== null && (
                     <span className="shrink-0 font-mono text-[11px] font-medium text-[#0F172A] dark:text-zinc-200">

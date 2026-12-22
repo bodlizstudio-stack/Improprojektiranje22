@@ -11,8 +11,14 @@ import type {
   AiProviderMode,
   AiRuntimeInfo,
   AllowedGeminiModel,
+  ExtractMetadataOptions,
   ExtractionResult,
 } from "./types";
+import {
+  hasGeminiApiKey,
+  isSparseExtractedText,
+  resolveHandwritingGeminiModel,
+} from "./vision";
 
 export function getAiRuntimeInfo(): AiRuntimeInfo {
   const raw = (process.env.AI_PROVIDER || "mock").trim().toLowerCase();
@@ -79,16 +85,32 @@ export async function extractDocumentMetadata(
   customInstruction?: string,
   propagateRateLimit = false,
   mimeType?: string,
-  propagateApiErrors = false
+  propagateApiErrors = false,
+  options?: ExtractMetadataOptions
 ): Promise<ExtractionResult> {
   const runtime = getAiRuntimeInfo();
   const isImageInput = Boolean(mimeType?.startsWith("image/"));
+  const handwritingMode = Boolean(options?.handwritingMode);
+  const forceVision = Boolean(options?.forceVision) || handwritingMode;
+  const pageImages = options?.pageImages;
+  const sparseText = isSparseExtractedText(text);
+  const hasVisualPayload = Boolean(
+    (pdfBuffer && pdfBuffer.byteLength > 0) ||
+      (pageImages && pageImages.length > 0)
+  );
+  const needsVision =
+    isImageInput ||
+    forceVision ||
+    (hasVisualPayload && sparseText);
+  const geminiKeyPresent = hasGeminiApiKey();
+  const shouldUseGemini =
+    runtime.mode === "gemini" || (geminiKeyPresent && needsVision);
 
-  if (runtime.mode !== "gemini" && !isImageInput && text.trim().length < 15) {
+  if (!shouldUseGemini && runtime.mode !== "gemini" && !isImageInput && text.trim().length < 15) {
     return extractWithMockAdapter({ text, fileName, companies });
   }
 
-  if (runtime.mode === "ollama") {
+  if (runtime.mode === "ollama" && !shouldUseGemini) {
     try {
       return await extractWithOllamaAdapter({
         text,
@@ -107,7 +129,13 @@ export async function extractDocumentMetadata(
     }
   }
 
-  if (runtime.mode === "gemini") {
+  if (shouldUseGemini) {
+    if (!geminiKeyPresent) {
+      throw new Error("GEMINI_API_KEY ni nastavljen na strežniku");
+    }
+    const geminiModel = handwritingMode
+      ? resolveHandwritingGeminiModel()
+      : requestedModel;
     try {
       return await extractWithGeminiAdapter({
         text,
@@ -115,8 +143,11 @@ export async function extractDocumentMetadata(
         companies,
         pdfBuffer,
         mimeType,
-        model: requestedModel,
+        model: geminiModel,
         customInstruction,
+        forceVision: forceVision || needsVision,
+        handwritingMode,
+        pageImages,
       });
     } catch (err) {
       if (
@@ -125,7 +156,7 @@ export async function extractDocumentMetadata(
       ) {
         throw err;
       }
-      if (propagateApiErrors) {
+      if (propagateApiErrors || needsVision) {
         throw err;
       }
       const reason =

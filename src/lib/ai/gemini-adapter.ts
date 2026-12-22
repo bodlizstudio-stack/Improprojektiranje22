@@ -9,6 +9,11 @@ import {
   type AllowedGeminiModel,
   type ExtractionResult,
 } from "./types";
+import {
+  isSparseExtractedText,
+  resolveHandwritingGeminiModel,
+  supportsGeminiThinkingBudget,
+} from "./vision";
 
 const RETRY_DELAYS_MS = [3000, 6000, 12000] as const;
 const RETRYABLE_STATUSES = new Set([429, 503]);
@@ -54,23 +59,60 @@ function stripJsonFences(raw: string): string {
   return fenced?.[1] ? fenced[1].trim() : trimmed;
 }
 
-function formatGeminiHttpError(status: number): string {
+function formatGeminiHttpError(status: number, detail?: string): string {
+  const suffix = detail?.trim() ? `: ${detail.trim().slice(0, 240)}` : "";
   if (status === 429) {
-    return "Presežena omejitev API (429)";
+    return `Presežena omejitev API (429)${suffix}`;
   }
   if (status === 503) {
-    return "Storitev Gemini začasno preobremenjena (503)";
+    return `Storitev Gemini začasno preobremenjena (503)${suffix}`;
   }
   if (status === 404) {
-    return "Model ni na voljo za ta API ključ (404)";
+    return `Model ni na voljo za ta API ključ (404)${suffix}`;
   }
   if (status === 401 || status === 403) {
-    return `Neveljaven ali zavrnjen API ključ (${status})`;
+    return `Neveljaven ali zavrnjen API ključ (${status})${suffix}`;
   }
   if (status === 400) {
-    return "Neveljavna zahteva za Gemini API (400)";
+    return `Neveljavna zahteva za Gemini API (400)${suffix}`;
   }
-  return `Napaka Gemini API (${status})`;
+  if (status === 413) {
+    return `Zahteva presega omejitev velikosti Gemini API (413)${suffix}`;
+  }
+  return `Napaka Gemini API (${status})${suffix}`;
+}
+
+async function readGeminiErrorDetail(response: Response): Promise<string> {
+  try {
+    const raw = await response.text();
+    if (!raw.trim()) return "";
+    try {
+      const parsed = JSON.parse(raw) as {
+        error?: { message?: string; status?: string };
+      };
+      return parsed.error?.message?.trim() || parsed.error?.status?.trim() || "";
+    } catch {
+      return raw.replace(/\s+/g, " ").trim().slice(0, 240);
+    }
+  } catch {
+    return "";
+  }
+}
+
+function extractGeminiJsonText(data: {
+  candidates?: Array<{
+    content?: { parts?: Array<{ text?: string; thought?: boolean }> };
+  }>;
+}): string {
+  const parts = data.candidates?.[0]?.content?.parts ?? [];
+  const visible = parts
+    .filter((part) => !part.thought && typeof part.text === "string")
+    .map((part) => part.text!.trim())
+    .filter(Boolean);
+  if (visible.length > 0) {
+    return visible[visible.length - 1]!;
+  }
+  return parts.map((part) => part.text?.trim() ?? "").filter(Boolean).at(-1) ?? "";
 }
 
 function resolveRetryDelayMs(response: Response, attemptIndex: number): number {
@@ -88,10 +130,11 @@ function resolveRetryDelayMs(response: Response, attemptIndex: number): number {
 async function callGenerateContentWithTimeout(
   endpoint: string,
   apiKey: string,
-  payload: Record<string, unknown>
+  payload: Record<string, unknown>,
+  timeoutMs = ATTEMPT_TIMEOUT_MS
 ): Promise<Response> {
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), ATTEMPT_TIMEOUT_MS);
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
 
   try {
     return await fetch(endpoint, {
@@ -116,7 +159,8 @@ async function callGenerateContentWithTimeout(
 async function fetchWithRetry(
   endpoint: string,
   apiKey: string,
-  payload: Record<string, unknown>
+  payload: Record<string, unknown>,
+  timeoutMs = ATTEMPT_TIMEOUT_MS
 ): Promise<Response> {
   let lastResponse: Response | null = null;
 
@@ -124,7 +168,8 @@ async function fetchWithRetry(
     const response = await callGenerateContentWithTimeout(
       endpoint,
       apiKey,
-      payload
+      payload,
+      timeoutMs
     );
     lastResponse = response;
 
@@ -144,12 +189,13 @@ async function fetchWithRetry(
 async function callModelEndpoints(
   targetModel: AllowedGeminiModel,
   apiKey: string,
-  payload: Record<string, unknown>
+  payload: Record<string, unknown>,
+  timeoutMs = ATTEMPT_TIMEOUT_MS
 ): Promise<Response> {
   const encodedModel = encodeURIComponent(targetModel);
   const studioEndpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodedModel}:generateContent`;
 
-  let response = await fetchWithRetry(studioEndpoint, apiKey, payload);
+  let response = await fetchWithRetry(studioEndpoint, apiKey, payload, timeoutMs);
 
   if (
     !response.ok &&
@@ -160,7 +206,8 @@ async function callModelEndpoints(
     const vertexResponse = await fetchWithRetry(
       vertexExpressEndpoint,
       apiKey,
-      payload
+      payload,
+      timeoutMs
     );
     if (vertexResponse.ok) {
       response = vertexResponse;
@@ -187,10 +234,16 @@ export async function generateGeminiJson({
   systemPrompt,
   userParts,
   model,
+  disableLiteFallback = false,
+  thinkingBudget,
+  timeoutMs,
 }: {
   systemPrompt: string;
   userParts: Array<Record<string, unknown>>;
   model?: AllowedGeminiModel;
+  disableLiteFallback?: boolean;
+  thinkingBudget?: number;
+  timeoutMs?: number;
 }): Promise<{ rawText: string; usedModel: AllowedGeminiModel }> {
   const apiKey = process.env.GEMINI_API_KEY?.trim();
   if (!apiKey) {
@@ -198,6 +251,16 @@ export async function generateGeminiJson({
   }
 
   const primaryModel = resolveConfiguredGeminiModel(model);
+  const generationConfig: Record<string, unknown> = {
+    temperature: 0.1,
+    responseMimeType: "application/json",
+  };
+  if (
+    typeof thinkingBudget === "number" &&
+    supportsGeminiThinkingBudget(primaryModel)
+  ) {
+    generationConfig.thinkingConfig = { thinkingBudget };
+  }
 
   const payload: Record<string, unknown> = {
     systemInstruction: {
@@ -209,22 +272,30 @@ export async function generateGeminiJson({
         parts: userParts,
       },
     ],
-    generationConfig: {
-      temperature: 0.1,
-      responseMimeType: "application/json",
-    },
+    generationConfig,
   };
 
+  const requestTimeout = timeoutMs ?? ATTEMPT_TIMEOUT_MS;
   let usedModel: AllowedGeminiModel = primaryModel;
-  let response = await callModelEndpoints(primaryModel, apiKey, payload);
+  let response = await callModelEndpoints(
+    primaryModel,
+    apiKey,
+    payload,
+    requestTimeout
+  );
 
-  if (!response.ok && FALLBACK_TRIGGER_STATUSES.has(response.status)) {
+  if (
+    !disableLiteFallback &&
+    !response.ok &&
+    FALLBACK_TRIGGER_STATUSES.has(response.status)
+  ) {
     for (const fallbackModel of FALLBACK_MODELS) {
       if (fallbackModel === primaryModel) continue;
       const fallbackResponse = await callModelEndpoints(
         fallbackModel,
         apiKey,
-        payload
+        payload,
+        requestTimeout
       );
       usedModel = fallbackModel;
       response = fallbackResponse;
@@ -234,6 +305,7 @@ export async function generateGeminiJson({
   }
 
   if (!response.ok) {
+    const detail = await readGeminiErrorDetail(response);
     await recordAiUsageEvent({
       model: usedModel,
       ok: false,
@@ -242,17 +314,17 @@ export async function generateGeminiJson({
 
     if (RETRYABLE_STATUSES.has(response.status)) {
       throw new AiRateLimitError(
-        formatGeminiHttpError(response.status),
+        formatGeminiHttpError(response.status, detail),
         response.status,
         parseRetryAfterSeconds(response)
       );
     }
-    throw new Error(formatGeminiHttpError(response.status));
+    throw new Error(formatGeminiHttpError(response.status, detail));
   }
 
   const data = (await response.json()) as {
     candidates?: Array<{
-      content?: { parts?: Array<{ text?: string }> };
+      content?: { parts?: Array<{ text?: string; thought?: boolean }> };
     }>;
     usageMetadata?: {
       promptTokenCount?: number;
@@ -269,7 +341,7 @@ export async function generateGeminiJson({
     totalTokens: data.usageMetadata?.totalTokenCount,
   }).catch(() => {});
 
-  const rawText = data.candidates?.[0]?.content?.parts?.[0]?.text;
+  const rawText = extractGeminiJsonText(data);
   if (!rawText) {
     throw new Error("Gemini API ni vrnil vsebine JSON");
   }
@@ -288,12 +360,19 @@ export async function extractWithGeminiAdapter({
   mimeType,
   model,
   customInstruction,
+  forceVision = false,
+  handwritingMode = false,
+  pageImages,
 }: AiAdapterInput): Promise<ExtractionResult> {
   const trimmedText = text.trim();
   const resolvedMimeType = mimeType?.trim() || "application/pdf";
   const isImageInput = resolvedMimeType.startsWith("image/");
   const isPdfInput = resolvedMimeType === "application/pdf";
   const supportsInlineBinary = isPdfInput || isImageInput;
+  const usablePageImages = (pageImages ?? []).filter(
+    (page) => page.buffer.byteLength > 0 && page.mimeType.startsWith("image/")
+  );
+  const hasPageImages = usablePageImages.length > 0;
   const hasInlineBuffer = Boolean(
     supportsInlineBinary && pdfBuffer && pdfBuffer.byteLength > 0
   );
@@ -303,55 +382,93 @@ export async function extractWithGeminiAdapter({
       pdfBuffer.byteLength > MAX_GEMINI_INLINE_PDF_BYTES
   );
   const canSendInlinePdf = hasInlineBuffer && !pdfTooLargeForInline;
+  const sparseText = isSparseExtractedText(trimmedText);
+  const mustUseVision =
+    isImageInput ||
+    handwritingMode ||
+    forceVision ||
+    (isPdfInput && sparseText);
   const isScannedPdf =
-    isImageInput || (isPdfInput && trimmedText.length < 50 && canSendInlinePdf);
+    isImageInput ||
+    hasPageImages ||
+    (isPdfInput && sparseText && (canSendInlinePdf || hasPageImages));
 
-  if (pdfTooLargeForInline && trimmedText.length < 15) {
-    const emptyResult = normalizeRawExtractionToResult(
-      {},
-      companies,
-      "gemini",
-      "Gemini (PDF >14 MB brez besedila)",
-      false
+  if (mustUseVision && !canSendInlinePdf && !hasPageImages) {
+    if (pdfTooLargeForInline) {
+      throw new Error(
+        "Poskeniran PDF presega 14 MB (omejitev vizualnega pošiljanja v Gemini). Stisnite PDF ali ga razdelite na manjše dele."
+      );
+    }
+    throw new Error(
+      "Za vizualno branje skeniranega dokumenta manjkajo bajti datoteke. Naložite dokument znova in ponovite AI branje."
     );
-    emptyResult.warnings.unshift(
-      "Poskeniran PDF presega 14 MB (omejitev vizualnega pošiljanja v Gemini); vnesite podatke ročno ali stisnite PDF."
-    );
-    return emptyResult;
   }
 
-  const userParts: Array<Record<string, unknown>> = canSendInlinePdf
-    ? [
-        {
-          inlineData: {
-            mimeType: resolvedMimeType,
-            data: pdfBuffer!.toString("base64"),
-          },
+  if (pdfTooLargeForInline && sparseText && !hasPageImages) {
+    throw new Error(
+      "Poskeniran PDF presega 14 MB (omejitev vizualnega pošiljanja v Gemini). Stisnite PDF ali ga razdelite na manjše dele."
+    );
+  }
+
+  const visionInstruction = handwritingMode
+    ? `Ime datoteke: ${fileName}\n\nNačin: PONOVNO BRANJE ROKOPISA. Natančno, vrstico po vrstico, vizualno preberi celoten dokument — tudi bledi svinčnik, pisano pisavo, robne pripise, črtanja, datume, ure in podpise. Ne zanašaj se samo na morebitno OCR plast.`
+    : isImageInput || hasPageImages
+    ? `Ime datoteke: ${fileName}\n\nDokument je slika oziroma izris strani (fotografija, sken ali ročni zapis). Natančno preberi celotno vsebino vizualno — vključno z rokopisom, opombami, zneski, datumi in žigi — ter izlušči metapodatke v zahtevani JSON obliki.`
+    : isScannedPdf
+    ? `Ime datoteke: ${fileName}\n\nDokument je poskeniran ali ročno napisan PDF (brez ali z zelo malo besedilne plasti). Natančno preberi celotno stran vizualno — vključno z rokopisom, robnimi opombami in žigi — ter izlušči metapodatke v zahtevani JSON obliki.`
+    : `${buildExtractionUserPrompt(
+        text,
+        fileName
+      )}\n\nPomembno: Preglej tudi priloženo vizualno podobo celotnega PDF dokumenta (robove, žige in ročne pripise, ki morda niso v besedilni plasti) in jih upoštevaj pri JSON odgovoru.`;
+
+  const userParts: Array<Record<string, unknown>> = [];
+  if (hasPageImages) {
+    for (const page of usablePageImages) {
+      userParts.push({
+        inlineData: {
+          mimeType: page.mimeType,
+          data: page.buffer.toString("base64"),
         },
-        {
-          text: isImageInput
-            ? `Ime datoteke: ${fileName}\n\nDokument je slika (fotografija ali sken dokumenta / ročnega zapiska). Natančno preberi celotno sliko vizualno — vključno z rokopisom, opombami, zneski, datumi in žigi — ter izlušči metapodatke v zahtevani JSON obliki.`
-            : isScannedPdf
-            ? `Ime datoteke: ${fileName}\n\nDokument je poskeniran ali ročno napisan PDF (brez ali z zelo malo besedilne plasti). Natančno preberi celotno stran vizualno — vključno z rokopisom, robnimi opombami in žigi — ter izlušči metapodatke v zahtevani JSON obliki.`
-            : `${buildExtractionUserPrompt(
-                text,
-                fileName
-              )}\n\nPomembno: Preglej tudi priloženo vizualno podobo celotnega PDF dokumenta (robove, žige in ročne pripise, ki morda niso v besedilni plasti) in jih upoštevaj pri JSON odgovoru.`,
-        },
-      ]
-    : [{ text: buildExtractionUserPrompt(text, fileName) }];
+      });
+    }
+  } else if (canSendInlinePdf) {
+    userParts.push({
+      inlineData: {
+        mimeType: resolvedMimeType,
+        data: pdfBuffer!.toString("base64"),
+      },
+    });
+  }
+  userParts.push({
+    text:
+      userParts.length > 0
+        ? visionInstruction
+        : buildExtractionUserPrompt(text, fileName),
+  });
+
+  const resolvedModel = handwritingMode
+    ? resolveHandwritingGeminiModel()
+    : model;
 
   const { rawText, usedModel } = await generateGeminiJson({
-    systemPrompt: buildExtractionSystemPrompt(companies, customInstruction),
+    systemPrompt: buildExtractionSystemPrompt(companies, customInstruction, {
+      handwritingMode,
+      visionMode: mustUseVision,
+    }),
     userParts,
-    model,
+    model: resolvedModel,
+    disableLiteFallback: handwritingMode,
+    thinkingBudget: handwritingMode ? 8192 : undefined,
+    timeoutMs: handwritingMode ? 50_000 : undefined,
   });
 
   const parsedJson = JSON.parse(rawText);
   const validated = AiRawExtractionSchema.parse(parsedJson);
 
   const shortModel = usedModel.replace(/^gemini-/, "");
-  const providerLabel = isImageInput
+  const providerLabel = handwritingMode
+    ? `Oblačni API (Gemini ${shortModel} · Rokopis)`
+    : isImageInput || hasPageImages
     ? `Oblačni API (Gemini ${shortModel} · Slika/OCR)`
     : isScannedPdf
     ? `Oblačni API (Gemini ${shortModel} · PDF/OCR)`
@@ -363,12 +480,16 @@ export async function extractWithGeminiAdapter({
     ? `Oblačni API (Gemini ${shortModel} · Besedilo)`
     : `Oblačni API (Gemini ${shortModel})`;
 
+  const visionSucceeded = Boolean(
+    hasPageImages || canSendInlinePdf || isImageInput
+  );
+
   return normalizeRawExtractionToResult(
     validated,
     companies,
     "gemini",
     providerLabel,
-    isScannedPdf ? true : trimmedText.length >= 15,
+    visionSucceeded ? true : trimmedText.length >= 15,
     { fileName, sourceText: text }
   );
 }

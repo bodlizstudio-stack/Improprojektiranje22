@@ -12,6 +12,7 @@ import React, {
 import {
   DEFAULT_GEMINI_MODEL,
   DEFAULT_QUEUE_SPEED,
+  HANDWRITING_PRECISION_MODEL,
   isAllowedGeminiModel,
   QUEUE_DELAY_BY_SPEED,
   QUEUE_SPEED_MIGRATION_VERSION,
@@ -86,6 +87,7 @@ import {
   expandZipArchiveBytes,
   readFileBytesReliably,
 } from "@/lib/upload-reader";
+import { renderPdfPagesForVision } from "@/lib/pdf-vision-pages";
 import {
   completeBatchTimer,
   computeBatchElapsedMs,
@@ -173,6 +175,7 @@ export interface WorkspaceDocument {
   handwritingNote?: string | null;
   uncertainFields?: Array<keyof DocumentMetadata>;
   processingStartedAt?: number | null;
+  processingLabel?: string | null;
   /**
    * Označuje dokument, ki je že potrjen in arhiviran ter skrit z Delovne mize za sprostitev RAM-a,
    * a ostaja na voljo v zavihku Tabela & Izvoz (/evidenca).
@@ -286,7 +289,11 @@ interface DocumentStoreContextValue {
   uploadFiles: (files: File[]) => Promise<void>;
   reanalyzeDocument: (
     uid: string,
-    options?: { modelOverride?: AllowedGeminiModel }
+    options?: {
+      modelOverride?: AllowedGeminiModel;
+      handwritingMode?: boolean;
+      forceVision?: boolean;
+    }
   ) => Promise<void>;
   updateDocumentMetadata: (uid: string, patch: Partial<DocumentMetadata>) => void;
   confirmDocument: (uid: string) => { ok: boolean; error?: string };
@@ -461,6 +468,10 @@ export function DocumentStoreProvider({
       fileBytes?: Uint8Array;
       modelOverride?: AllowedGeminiModel;
       retryCount?: number;
+      handwritingMode?: boolean;
+      forceVision?: boolean;
+      pageImages?: Array<{ mimeType: string; bytes: Uint8Array; fileName: string }>;
+      processingLabel?: string;
     }>
   >([]);
   const queueRunningRef = useRef<boolean>(false);
@@ -1455,6 +1466,13 @@ export function DocumentStoreProvider({
                   ...doc,
                   status: "processing",
                   processingStartedAt: startedAt,
+                  processingLabel:
+                    item.processingLabel ??
+                    (item.handwritingMode
+                      ? `Natančno berem rokopis (${HANDWRITING_PRECISION_MODEL})...`
+                      : item.forceVision
+                      ? "Vizualno berem skeniran dokument z Gemini Vision..."
+                      : "AI analiza v teku..."),
                   error: undefined,
                 }
               : doc
@@ -1464,15 +1482,47 @@ export function DocumentStoreProvider({
         try {
           const retryCount = item.retryCount ?? 0;
           const formData = new FormData();
-          const uploadFile = item.fileBytes
-            ? new File([item.fileBytes.slice()], item.file.name, {
-                type: item.file.type || getMimeTypeForFileName(item.file.name),
-                lastModified: item.file.lastModified,
-              })
-            : item.file;
+          let uploadBytes = item.fileBytes;
+          if (!uploadBytes || uploadBytes.byteLength === 0) {
+            try {
+              uploadBytes = new Uint8Array(await item.file.arrayBuffer());
+            } catch {
+              uploadBytes = undefined;
+            }
+          }
+          if (!uploadBytes || uploadBytes.byteLength === 0) {
+            throw new Error(
+              "Datoteka nima berljivih bajtov za AI analizo. Naložite dokument znova."
+            );
+          }
+          const uploadFile = new File([uploadBytes.slice()], item.file.name, {
+            type: item.file.type || getMimeTypeForFileName(item.file.name),
+            lastModified: item.file.lastModified,
+          });
           formData.append("file", uploadFile);
           formData.append("companies", JSON.stringify(companiesRef.current));
-          formData.append("model", item.modelOverride ?? geminiModelRef.current);
+          formData.append(
+            "model",
+            item.handwritingMode
+              ? HANDWRITING_PRECISION_MODEL
+              : item.modelOverride ?? geminiModelRef.current
+          );
+          if (item.forceVision || item.handwritingMode) {
+            formData.append("forceVision", "1");
+          }
+          if (item.handwritingMode) {
+            formData.append("handwritingMode", "1");
+          }
+          if (item.pageImages && item.pageImages.length > 0) {
+            item.pageImages.forEach((page, index) => {
+              formData.append(
+                `pageImage${index}`,
+                new File([page.bytes.slice()], page.fileName, {
+                  type: page.mimeType,
+                })
+              );
+            });
+          }
           if (retryCount < 3) {
             formData.append("allowRetry429", "1");
           }
@@ -1630,6 +1680,7 @@ export function DocumentStoreProvider({
                   provider: result.provider,
                   providerLabel: result.providerLabel,
                   processingStartedAt: null,
+                  processingLabel: null,
                   error: undefined,
                   status: nextStatus,
                 };
@@ -1683,6 +1734,7 @@ export function DocumentStoreProvider({
                       ...doc,
                       status: "error",
                       processingStartedAt: null,
+                      processingLabel: null,
                       error: message,
                       warnings: [message],
                     }
@@ -2012,15 +2064,48 @@ export function DocumentStoreProvider({
   const reanalyzeDocument = useCallback(
     async (
       uid: string,
-      options?: { modelOverride?: AllowedGeminiModel }
+      options?: {
+        modelOverride?: AllowedGeminiModel;
+        handwritingMode?: boolean;
+        forceVision?: boolean;
+      }
     ) => {
       const target = allDocumentsRef.current.find((d) => d.uid === uid);
       if (!target) return;
       if (target.status === "queued" || target.status === "processing") return;
 
+      const failReanalyze = (errMsg: string) => {
+        setAllDocuments((prev) =>
+          prev.map((doc) =>
+            doc.uid === uid
+              ? {
+                  ...doc,
+                  status: "error",
+                  processingStartedAt: null,
+                  processingLabel: null,
+                  error: errMsg,
+                  warnings: [errMsg],
+                }
+              : doc
+          )
+        );
+      };
+
       let targetFile = target.file;
       let targetBytes = target.fileBytes ?? null;
-      if (!targetFile && !targetBytes && storageModeRef.current === "browser") {
+
+      if ((!targetBytes || targetBytes.byteLength === 0) && targetFile) {
+        try {
+          targetBytes = new Uint8Array(await targetFile.arrayBuffer());
+        } catch {
+          targetBytes = null;
+        }
+      }
+
+      if (
+        (!targetBytes || targetBytes.byteLength === 0) &&
+        storageModeRef.current === "browser"
+      ) {
         const stored = await getBrowserFileBytes(uid);
         if (stored) {
           targetBytes = stored.bytes;
@@ -2029,12 +2114,22 @@ export function DocumentStoreProvider({
           });
         }
       }
-      if (!targetFile && target.dbId && storageModeRef.current !== "browser") {
+
+      if (
+        (!targetBytes || targetBytes.byteLength === 0) &&
+        target.dbId &&
+        storageModeRef.current !== "browser"
+      ) {
         try {
           const pdfRes = await fetch(
             `/api/documents/${encodeURIComponent(target.dbId)}/pdf`
           );
-          if (!pdfRes.ok) return;
+          if (!pdfRes.ok) {
+            failReanalyze(
+              "Datoteke ni bilo mogoče prebrati iz lokalnega arhiva. Naložite dokument znova."
+            );
+            return;
+          }
           const blob = await pdfRes.blob();
           targetBytes = new Uint8Array(await blob.arrayBuffer());
           targetFile = new File(
@@ -2047,47 +2142,90 @@ export function DocumentStoreProvider({
             }
           );
         } catch {
+          failReanalyze(
+            "Datoteke ni bilo mogoče prebrati iz lokalnega arhiva. Naložite dokument znova."
+          );
           return;
         }
       }
-      if (!targetFile) return;
+
       if (!targetBytes || targetBytes.byteLength === 0) {
-        try {
-          targetBytes = new Uint8Array(await targetFile.arrayBuffer());
-        } catch {
-          targetBytes = null;
-        }
+        failReanalyze(
+          "Izvirnih bajtov dokumenta ni več v pomnilniku. Naložite datoteko znova in ponovite AI branje."
+        );
+        return;
       }
-      const resolvedByteSize = targetBytes?.byteLength ?? targetFile.size;
+
+      if (!targetFile) {
+        targetFile = new File(
+          [targetBytes.slice()],
+          target.originalFileName || "dokument.pdf",
+          {
+            type: getMimeTypeForFileName(
+              target.originalFileName || "dokument.pdf"
+            ),
+          }
+        );
+      }
+
+      const resolvedByteSize = targetBytes.byteLength;
       if (
         storageModeRef.current === "browser" &&
         resolvedByteSize > maxUploadMbRef.current * 1024 * 1024
       ) {
-        const errMsg = `Datoteka presega spletno omejitev ${maxUploadMbRef.current} MB na posamezno datoteko za AI branje.`;
-        setAllDocuments((prev) =>
-          prev.map((doc) =>
-            doc.uid === uid
-              ? {
-                  ...doc,
-                  status: "error",
-                  error: errMsg,
-                  warnings: [errMsg],
-                }
-              : doc
-          )
+        failReanalyze(
+          `Datoteka presega spletno omejitev ${maxUploadMbRef.current} MB na posamezno datoteko za AI branje.`
         );
         return;
       }
       if (
-        resolvedByteSize === 0 ||
-        (!isPdfFileName(targetFile.name) &&
-          !isImageFileName(targetFile.name) &&
-          !isTextExtractableFileName(targetFile.name))
+        !isPdfFileName(targetFile.name) &&
+        !isImageFileName(targetFile.name) &&
+        !isTextExtractableFileName(targetFile.name)
       ) {
+        failReanalyze("Te vrste datoteke ni mogoče znova poslati v AI branje.");
         return;
       }
+
+      const handwritingMode = Boolean(options?.handwritingMode);
+      const previousWasWeak =
+        target.status === "error" ||
+        target.status === "manual" ||
+        target.provider === "mock" ||
+        target.provider === "manual" ||
+        target.warnings.some((w) =>
+          /izbrisljivega besedila|skeniran|ročni vnos/i.test(w)
+        );
+      const forceVision =
+        Boolean(options?.forceVision) ||
+        handwritingMode ||
+        previousWasWeak ||
+        isImageFileName(targetFile.name);
+
+      let pageImages:
+        | Array<{ mimeType: string; bytes: Uint8Array; fileName: string }>
+        | undefined;
+      if (handwritingMode && isPdfFileName(targetFile.name)) {
+        const rendered = await renderPdfPagesForVision(targetBytes, {
+          maxPages: 3,
+          scale: 2,
+          maxTotalBytes: Math.max(
+            512 * 1024,
+            maxUploadMbRef.current * 1024 * 1024 - resolvedByteSize - 64 * 1024
+          ),
+        });
+        if (rendered.length > 0) {
+          pageImages = rendered;
+        }
+      }
+
       const resolvedFile: File = targetFile;
-      const resolvedBytes: Uint8Array | undefined = targetBytes ?? undefined;
+      const resolvedBytes: Uint8Array = targetBytes;
+      const processingLabel = handwritingMode
+        ? `Natančno berem rokopis (${HANDWRITING_PRECISION_MODEL})...`
+        : forceVision
+        ? "Vizualno berem dokument z Gemini Vision..."
+        : "Ponovno berem dokument z AI...";
 
       cancelledUidsRef.current.delete(uid);
       if (!queueRunningRef.current && queueRef.current.length === 0) {
@@ -2096,18 +2234,27 @@ export function DocumentStoreProvider({
       }
       const existingQueued = queueRef.current.find((q) => q.uid === uid);
       if (existingQueued) {
-        if (options?.modelOverride) {
-          existingQueued.modelOverride = options.modelOverride;
-        }
-        if (resolvedBytes) {
-          existingQueued.fileBytes = resolvedBytes;
-        }
+        existingQueued.file = resolvedFile;
+        existingQueued.fileBytes = resolvedBytes;
+        existingQueued.modelOverride = handwritingMode
+          ? HANDWRITING_PRECISION_MODEL
+          : options?.modelOverride;
+        existingQueued.handwritingMode = handwritingMode;
+        existingQueued.forceVision = forceVision;
+        existingQueued.pageImages = pageImages;
+        existingQueued.processingLabel = processingLabel;
       } else {
         queueRef.current.push({
           uid: target.uid,
           file: resolvedFile,
           fileBytes: resolvedBytes,
-          modelOverride: options?.modelOverride,
+          modelOverride: handwritingMode
+            ? HANDWRITING_PRECISION_MODEL
+            : options?.modelOverride,
+          handwritingMode,
+          forceVision,
+          pageImages,
+          processingLabel,
         });
         batchTotalRef.current += 1;
       }
@@ -2119,9 +2266,11 @@ export function DocumentStoreProvider({
             ? {
                 ...doc,
                 file: resolvedFile,
-                fileBytes: resolvedBytes ?? doc.fileBytes ?? null,
+                fileBytes: resolvedBytes,
+                fileSizeBytes: resolvedBytes.byteLength,
                 status: "queued",
                 processingStartedAt: null,
+                processingLabel,
                 error: undefined,
               }
             : doc

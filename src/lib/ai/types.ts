@@ -88,6 +88,11 @@ export interface AiRuntimeInfo {
   fallbackReason?: string;
 }
 
+export interface VisionPageImage {
+  mimeType: string;
+  buffer: Buffer;
+}
+
 export interface AiAdapterInput {
   text: string;
   fileName: string;
@@ -96,6 +101,15 @@ export interface AiAdapterInput {
   mimeType?: string;
   model?: AllowedGeminiModel;
   customInstruction?: string;
+  forceVision?: boolean;
+  handwritingMode?: boolean;
+  pageImages?: VisionPageImage[];
+}
+
+export interface ExtractMetadataOptions {
+  forceVision?: boolean;
+  handwritingMode?: boolean;
+  pageImages?: VisionPageImage[];
 }
 
 export interface AiDailyUsage {

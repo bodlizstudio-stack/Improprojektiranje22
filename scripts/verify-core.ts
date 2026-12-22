@@ -46,9 +46,11 @@ import {
   writeIssueDateToCell,
 } from "../src/lib/excel-export";
 import { extractWithMockAdapter } from "../src/lib/ai/mock-adapter";
+import { extractDocumentMetadata } from "../src/lib/ai";
 import { parseNamingRuleLocally } from "../src/lib/ai/naming-rule";
 import { normalizeRawExtractionToResult } from "../src/lib/ai/normalize";
 import { buildExtractionSystemPrompt } from "../src/lib/ai/prompt";
+import { HANDWRITING_PRECISION_MODEL } from "../src/lib/ai/types";
 import { createDemoPdfFiles } from "../src/lib/demo-pdfs";
 import {
   AiRawExtractionSchema,
@@ -3109,6 +3111,206 @@ async function run() {
   assert.ok(customDateCell.value instanceof Date);
   assert.equal(customDateCell.value.toISOString().slice(0, 10), "2026-12-10");
   assert.equal(customDateCell.numFmt, "dd.mm.yyyy");
+
+  // 32. Skenirani PDF, Gemini Vision, rokopis in jasne napake API
+  console.log("32. Preverjanje skeniranega PDF (Gemini Vision), rokopisa in napak API...");
+  const visionPdfBytes = Buffer.from(
+    [
+      "%PDF-1.4",
+      "1 0 obj",
+      "<< /Type /Catalog /Pages 2 0 R >>",
+      "endobj",
+      "2 0 obj",
+      "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+      "endobj",
+      "3 0 obj",
+      "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] >>",
+      "endobj",
+      "xref",
+      "0 4",
+      "0000000000 65535 f ",
+      "0000000009 00000 n ",
+      "0000000058 00000 n ",
+      "0000000115 00000 n ",
+      "trailer",
+      "<< /Size 4 /Root 1 0 R >>",
+      "startxref",
+      "184",
+      "%%EOF",
+    ].join("\n"),
+    "ascii"
+  );
+
+  const previousAiProvider = process.env.AI_PROVIDER;
+  const previousGeminiKey = process.env.GEMINI_API_KEY;
+  const previousGeminiModel = process.env.GEMINI_MODEL;
+  const previousHandwritingModel = process.env.GEMINI_HANDWRITING_MODEL;
+  const originalFetch = globalThis.fetch;
+
+  const geminiSuccessPayload = {
+    datumPrejema: "03.12.2026",
+    datumDokumenta: "03.12.2026",
+    vrstaDokumenta: "POŠTA",
+    podjetje: null,
+    naslovnik: "JERNEJ JENSTERLE",
+    vrstaStoritve: "LUKA POVHE, OGLED OBJEKTA, 03.12.2026",
+    hasHandwriting: true,
+    handwritingNote:
+      "Prebrano iz rokopisa: Jernej Jensterle, Luka Povhe – ogled objekta 03.12.2026",
+    uncertainFields: [],
+  };
+
+  try {
+    process.env.AI_PROVIDER = "mock";
+    process.env.GEMINI_API_KEY = "test-gemini-key";
+    process.env.GEMINI_MODEL = "gemini-3.5-flash-lite";
+    delete process.env.GEMINI_HANDWRITING_MODEL;
+
+    const capturedBodies: Array<Record<string, unknown>> = [];
+    const capturedUrls: string[] = [];
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      capturedUrls.push(String(input));
+      capturedBodies.push(JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>);
+      return new Response(
+        JSON.stringify({
+          candidates: [
+            {
+              content: {
+                parts: [{ text: JSON.stringify(geminiSuccessPayload) }],
+              },
+            },
+          ],
+          usageMetadata: {
+            promptTokenCount: 12,
+            candidatesTokenCount: 24,
+            totalTokenCount: 36,
+          },
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      );
+    }) as typeof fetch;
+
+    const scannedVision = await extractDocumentMetadata(
+      "",
+      "sken_rokopis.pdf",
+      DEFAULT_COMPANIES,
+      visionPdfBytes,
+      "gemini-3.5-flash-lite",
+      undefined,
+      true,
+      "application/pdf",
+      true
+    );
+    assert.equal(scannedVision.provider, "gemini");
+    assert.equal(
+      scannedVision.warnings.some((w) => w.includes("izbrisljivega besedila")),
+      false,
+      "Skeniran PDF z Gemini Vision ne sme vrniti opozorila o neizbrisljivem besedilu"
+    );
+    assert.equal(
+      scannedVision.warnings.some((w) => w.includes("Podjetje ni bilo jasno prepoznano")),
+      false,
+      "Privzeta dodelitev INPRO GROUP na ročnem listku ne sme biti napaka ekstrakcije"
+    );
+    assert.equal(scannedVision.fields.sifraPodjetja, "6");
+    const scannedBody = capturedBodies[0] as {
+      contents?: Array<{ parts?: Array<{ inlineData?: { mimeType?: string; data?: string }; text?: string }> }>;
+      systemInstruction?: { parts?: Array<{ text?: string }> };
+    };
+    const scannedInline = scannedBody.contents?.[0]?.parts?.find((part) => part.inlineData);
+    assert.equal(scannedInline?.inlineData?.mimeType, "application/pdf");
+    assert.ok(
+      (scannedInline?.inlineData?.data?.length ?? 0) > 20,
+      "Skeniran PDF mora biti poslan kot inlineData application/pdf"
+    );
+
+    capturedBodies.length = 0;
+    capturedUrls.length = 0;
+    const handwritingResult = await extractDocumentMetadata(
+      "Delni OCR sloj z nekaj tiskanimi znaki na skenu dokumenta.",
+      "rokopis.pdf",
+      DEFAULT_COMPANIES,
+      visionPdfBytes,
+      "gemini-3.5-flash-lite",
+      undefined,
+      true,
+      "application/pdf",
+      true,
+      { handwritingMode: true, forceVision: true }
+    );
+    assert.equal(handwritingResult.provider, "gemini");
+    assert.ok(
+      capturedUrls[0]?.includes(HANDWRITING_PRECISION_MODEL),
+      "Ponovi za rokopis mora uporabiti natančnejši model, ne flash-lite"
+    );
+    assert.equal(capturedUrls[0]?.includes("flash-lite"), false);
+    const handwritingBody = capturedBodies[0] as {
+      contents?: Array<{ parts?: Array<{ inlineData?: { mimeType?: string } }> }>;
+      systemInstruction?: { parts?: Array<{ text?: string }> };
+      generationConfig?: { thinkingConfig?: { thinkingBudget?: number } };
+    };
+    assert.ok(
+      handwritingBody.contents?.[0]?.parts?.some((part) => part.inlineData),
+      "handwritingMode mora prisilno poslati vizualne podatke"
+    );
+    const handwritingPrompt = handwritingBody.systemInstruction?.parts?.[0]?.text ?? "";
+    assert.ok(handwritingPrompt.includes("STROGI POSTOPEK ZA ROKOPIS"));
+    assert.ok(handwritingPrompt.includes("Prebrano iz rokopisa"));
+    assert.equal(handwritingBody.generationConfig?.thinkingConfig?.thinkingBudget, 8192);
+    assert.equal(
+      handwritingResult.handwritingNote,
+      geminiSuccessPayload.handwritingNote
+    );
+
+    globalThis.fetch = (async () =>
+      new Response(
+        JSON.stringify({
+          error: { message: "Internal error from Gemini", status: "INTERNAL" },
+        }),
+        { status: 500, headers: { "Content-Type": "application/json" } }
+      )) as typeof fetch;
+
+    let apiErrorMessage = "";
+    try {
+      await extractDocumentMetadata(
+        "",
+        "sken_napaka.pdf",
+        DEFAULT_COMPANIES,
+        visionPdfBytes,
+        "gemini-3.5-flash-lite",
+        undefined,
+        true,
+        "application/pdf",
+        true
+      );
+    } catch (err) {
+      apiErrorMessage = err instanceof Error ? err.message : String(err);
+    }
+    assert.ok(apiErrorMessage.includes("500"), "Napaka API mora vsebovati dejanski status");
+    assert.equal(
+      apiErrorMessage.includes("izbrisljivega besedila"),
+      false,
+      "Napaka API se ne sme zamaskirati s sporočilom o skeniranem PDF"
+    );
+    assert.ok(
+      apiErrorMessage.includes("Internal error from Gemini") ||
+        apiErrorMessage.includes("Napaka Gemini API"),
+      "Uporabnik mora dobiti konkreten razlog napake Gemini"
+    );
+  } finally {
+    globalThis.fetch = originalFetch;
+    if (previousAiProvider === undefined) delete process.env.AI_PROVIDER;
+    else process.env.AI_PROVIDER = previousAiProvider;
+    if (previousGeminiKey === undefined) delete process.env.GEMINI_API_KEY;
+    else process.env.GEMINI_API_KEY = previousGeminiKey;
+    if (previousGeminiModel === undefined) delete process.env.GEMINI_MODEL;
+    else process.env.GEMINI_MODEL = previousGeminiModel;
+    if (previousHandwritingModel === undefined) {
+      delete process.env.GEMINI_HANDWRITING_MODEL;
+    } else {
+      process.env.GEMINI_HANDWRITING_MODEL = previousHandwritingModel;
+    }
+  }
 
   console.log("VSI TESTI OSNOVNE LOGIKE SO USPEŠNO OPRAVLJENI!");
 }

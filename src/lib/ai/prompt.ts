@@ -1,8 +1,14 @@
 import type { CompanyOption } from "@/lib/schemas/document";
 
+export interface ExtractionPromptOptions {
+  handwritingMode?: boolean;
+  visionMode?: boolean;
+}
+
 export function buildExtractionSystemPrompt(
   companies: CompanyOption[],
-  customInstruction?: string
+  customInstruction?: string,
+  options?: ExtractionPromptOptions
 ): string {
   const companyList = companies
     .map((c) => {
@@ -119,7 +125,18 @@ ${companyList}
 - Če je na računu ali dopisu na roke pripisano ime projekta, investitorja ali lokacije, to vključi v "vrstaStoritve" (do 65 znakov, z VELIKIMI ČRKAMI).
 - Če je na roke ali s štampiljko zapisano "plačano", "poravnano" ali "gotovina", nastavi "placano": "plačano". Če je zapisano "založeno", nastavi "založena sredstva".
 - Če je del rokopisa nejasen ali delno nečitljiv, NE izmišljuj podatkov: zapiši najbolj verjetno obliko (ali pusti null / "") in ime polja dodaj v "uncertainFields" (dovoljena imena: "datumPrejema", "datumDokumenta", "vrstaDokumenta", "podjetje", "stInterneFakture", "stDobaviteljeveFakture", "naslovnik", "vrstaStoritve", "neto", "ddv", "bruto", "valuta", "placano", "zalozenaSredstva").
-- Nastavi "hasHandwriting": true ter v "handwritingNote" zapiši kratek povzetek v slovenščini, ko dokument vsebuje rokopis; sicer "hasHandwriting": false, "handwritingNote": null, "uncertainFields": [].${customSection}`;
+- Nastavi "hasHandwriting": true ter v "handwritingNote" zapiši kratek povzetek v slovenščini, ko dokument vsebuje rokopis; sicer "hasHandwriting": false, "handwritingNote": null, "uncertainFields": [].${
+    options?.handwritingMode || options?.visionMode
+      ? `
+
+6. STROGI POSTOPEK ZA ROKOPIS, SKEN IN SLIKO (obvezno, kadar je dokument skeniran, slika ali je vklopljen način branja rokopisa):
+- Najprej natančno, vrstico po vrstico, preberi in razvozljaj VSE ročno napisane besede, imena, priimke, številke, datume, ure in pripise na robovih. Upoštevaj slovensko pisano pisavo, šumnike č/š/ž ter slovar znanih zaposlenih, rednih strank, krajev in ustanov INPRO GROUP iz razdelka 3.
+- Preglej celotno stran vizualno, tudi če obstaja delna ali slaba OCR besedilna plast: robne opombe, črtanja, datumi, podpisi, žigi in bledi svinčnik so enako pomembni kot tiskano besedilo.
+- Nikoli ne odnehaj prehitro s praznimi ali generičnimi opisi ("ROČNI ZAPIS", "ROČNI ZAPISKI", "NEZNANO"), če se da prebrati vsaj del vsebine. Zapiši dejanske osebe, zadevo/projekt in datum na koncu v obliki DD.MM.LLLL. 1. oseba gre v "naslovnik"; ostale osebe + 2–3 ključne besede + datum na koncu gredo v "vrstaStoritve".
+- V "handwritingNote" v slovenščini na kratko izpiši, kaj točno si prebral iz rokopisa (npr. "Prebrano iz rokopisa: Jernej Jensterle, Luka Povhe – ogled objekta 03.12.2026"). V "uncertainFields" dodaj samo polja, kjer je posamezna beseda res nečitljiva.
+- Ohrani vsa veljavna poslovna pravila: šifra 6 za "INPRO GROUP D.O.O.", šifra 1 za "INPRO 22 DESIGN", ločen "datumDokumenta", "DOPIS" za interne e-maile INPRO ter valuti "EUR"/"USD".`
+      : ""
+  }${customSection}`;
 }
 
 export function buildExtractionUserPrompt(text: string, fileName: string): string {

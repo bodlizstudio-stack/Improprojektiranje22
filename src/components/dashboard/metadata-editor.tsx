@@ -379,13 +379,12 @@ export function MetadataEditor() {
   const isBusy =
     selectedDocument.status === "queued" ||
     selectedDocument.status === "processing";
-  const showReanalyze =
-    canRunAi &&
-    (selectedDocument.status === "error" ||
-      selectedDocument.status === "warning" ||
-      selectedDocument.warnings.length > 0 ||
-      selectedDocument.provider === "mock" ||
-      isDxfDoc);
+  const showReanalyze = canRunAi;
+  const processingStatusText =
+    selectedDocument.processingLabel ||
+    (selectedDocument.status === "processing"
+      ? "AI analiza v teku..."
+      : "Čaka v čakalni vrsti...");
   const baseVisibleWarnings = isManualTechnical
     ? selectedDocument.warnings.filter(
         (w) =>
@@ -434,11 +433,9 @@ export function MetadataEditor() {
               className="inline-flex items-center gap-1 rounded-md border border-slate-200/80 bg-[#F8FAFC] px-2 py-1 text-[11px] font-medium text-slate-700 transition-colors hover:border-[#0F766E]/50 hover:text-[#0F766E] disabled:opacity-50 dark:border-slate-800 dark:bg-[#09090B] dark:text-zinc-300"
             >
               <RefreshCw
-                className={`h-3 w-3 ${
-                  selectedDocument.status === "processing" ? "animate-spin" : ""
-                }`}
+                className={`h-3 w-3 ${isBusy ? "animate-spin" : ""}`}
               />
-              <span>Ponovi AI</span>
+              <span>{isBusy ? "Berem..." : "Ponovi AI"}</span>
             </button>
           )}
           {!isConfirmedLocked && canReanalyzeHandwriting && (
@@ -448,13 +445,21 @@ export function MetadataEditor() {
               onClick={() =>
                 reanalyzeDocument(selectedDocument.uid, {
                   modelOverride: HANDWRITING_PRECISION_MODEL,
+                  handwritingMode: true,
+                  forceVision: true,
                 })
               }
               title="Enkratno ponovi analizo za ta dokument z natančnejšim modelom (gemini-2.5-flash) brez spremembe nastavitev"
               className="inline-flex items-center gap-1 rounded-md border border-amber-200/90 bg-amber-50/70 px-2 py-1 text-[11px] font-medium text-amber-800 transition-colors hover:border-amber-300 hover:bg-amber-100/70 disabled:opacity-50 dark:border-amber-800/60 dark:bg-amber-950/35 dark:text-amber-300 dark:hover:bg-amber-950/60"
             >
-              <PenTool className="h-3 w-3" />
-              <span className="hidden sm:inline">Ponovi za rokopis</span>
+              {isBusy ? (
+                <Loader2 className="h-3 w-3 animate-spin" />
+              ) : (
+                <PenTool className="h-3 w-3" />
+              )}
+              <span className="hidden sm:inline">
+                {isBusy ? "Berem rokopis..." : "Ponovi za rokopis"}
+              </span>
             </button>
           )}
           {selectedDocument.status === "error" && (
@@ -506,8 +511,8 @@ export function MetadataEditor() {
                 onClick={() => reanalyzeDocument(selectedDocument.uid)}
                 className="inline-flex shrink-0 items-center gap-1 rounded-md border border-red-300 bg-white px-2.5 py-1 text-[11px] font-semibold text-red-700 transition-colors hover:bg-red-100/70 disabled:opacity-50 dark:border-red-800/70 dark:bg-[#09090B] dark:text-red-200 dark:hover:bg-red-950/60"
               >
-                <RefreshCw className="h-3 w-3" />
-                <span>Ponovi AI</span>
+                <RefreshCw className={`h-3 w-3 ${isBusy ? "animate-spin" : ""}`} />
+                <span>{isBusy ? "Berem..." : "Ponovi AI"}</span>
               </button>
             )}
           </div>
@@ -525,7 +530,7 @@ export function MetadataEditor() {
         {selectedDocument.status === "queued" && (
           <div className="flex items-center gap-2 rounded-lg border border-indigo-200/80 bg-indigo-50/70 px-3 py-1.5 text-[11px] font-medium text-indigo-800 dark:border-indigo-900/60 dark:bg-indigo-950/35 dark:text-indigo-200">
             <Hourglass className="h-3.5 w-3.5 shrink-0" />
-            <span>Čaka v čakalni vrsti...</span>
+            <span>{processingStatusText}</span>
           </div>
         )}
 
@@ -533,7 +538,7 @@ export function MetadataEditor() {
           <div className="flex items-center justify-between gap-2 rounded-lg border border-sky-200/80 bg-sky-50/70 px-3 py-1.5 text-[11px] font-medium text-sky-800 dark:border-sky-900/60 dark:bg-sky-950/35 dark:text-sky-200">
             <div className="flex items-center gap-2">
               <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin" />
-              <span>AI analiza v teku...</span>
+              <span>{processingStatusText}</span>
             </div>
             <span className="font-mono text-[11px] font-semibold tabular-nums">
               {formatElapsedSeconds(
@@ -544,7 +549,7 @@ export function MetadataEditor() {
           </div>
         )}
 
-        {selectedDocument.hasHandwriting && (
+        {(selectedDocument.hasHandwriting || selectedDocument.handwritingNote) && (
           <div className="flex flex-col gap-2 rounded-lg border border-amber-200/90 bg-amber-50/60 p-2.5 text-[11px] text-amber-900 dark:border-amber-800/60 dark:bg-amber-950/30 dark:text-amber-200">
             <div className="flex items-start gap-2">
               <PenTool className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-600 dark:text-amber-400" />
@@ -567,6 +572,8 @@ export function MetadataEditor() {
                   onClick={() =>
                     reanalyzeDocument(selectedDocument.uid, {
                       modelOverride: HANDWRITING_PRECISION_MODEL,
+                      handwritingMode: true,
+                      forceVision: true,
                     })
                   }
                   className="inline-flex items-center gap-1 rounded-md border border-amber-300/80 bg-white px-2 py-1 text-[10px] font-semibold text-amber-900 transition-colors hover:bg-amber-100/60 disabled:opacity-50 dark:border-amber-700/70 dark:bg-[#09090B] dark:text-amber-200 dark:hover:bg-amber-950/60"

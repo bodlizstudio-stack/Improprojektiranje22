@@ -214,14 +214,15 @@ export function normalizeRawExtractionToResult(
     vrstaDokumenta,
     vrstaStoritve
   );
+  const rawCompanyMentioned = Boolean(raw.podjetje?.trim());
 
   const confidence: FieldConfidenceMap = {
     datumPrejema: validDate ? "high" : "low",
     datumDokumenta: datumDokumenta ? "high" : "medium",
     mesecObracuna: validDate ? "high" : "medium",
     vrstaDokumenta: raw.vrstaDokumenta ? "high" : "low",
-    podjetje: matchedCompany ? "high" : "low",
-    sifraPodjetja: matchedCompany ? "high" : "low",
+    podjetje: matchedCompany || !rawCompanyMentioned ? "high" : "low",
+    sifraPodjetja: matchedCompany || !rawCompanyMentioned ? "high" : "low",
     stInterneFakture:
       vrstaDokumenta === "I_RAČUN"
         ? stInterneFakture
@@ -253,7 +254,7 @@ export function normalizeRawExtractionToResult(
 
   const missingFields: Array<keyof ExtractedFieldsDraft> = [];
   if (!validDate) missingFields.push("datumPrejema");
-  if (!matchedCompany) missingFields.push("podjetje");
+  if (!matchedCompany && rawCompanyMentioned) missingFields.push("podjetje");
   if (naslovnikMissing) missingFields.push("naslovnik");
   if (
     (!invoiceDoc && !vrstaStoritve) ||
@@ -273,7 +274,7 @@ export function normalizeRawExtractionToResult(
   }
 
   const warnings: string[] = [];
-  if (!textExtracted) {
+  if (!textExtracted && provider !== "gemini") {
     warnings.push(
       "PDF ne vsebuje izbrisljivega besedila (verjetno skeniran dokument). Prosimo, vnesite podatke ročno."
     );
@@ -283,7 +284,7 @@ export function normalizeRawExtractionToResult(
       "Datuma prejema ni bilo mogoče zanesljivo prebrati – vstavljen je današnji datum."
     );
   }
-  if (!matchedCompany) {
+  if (!matchedCompany && rawCompanyMentioned) {
     warnings.push(
       `Podjetje ni bilo jasno prepoznano; prednastavljeno je ${company.name}.`
     );

@@ -27,6 +27,7 @@ import {
   verifySessionToken,
 } from "@/lib/security/session";
 import { extractTextFromOfficeOrTextBuffer } from "@/lib/security/text-extractor";
+import { isSparseExtractedText } from "@/lib/ai/vision";
 
 export const runtime = "nodejs";
 export const maxDuration = 60;
@@ -299,6 +300,25 @@ export async function POST(request: NextRequest) {
   }
 
   const allowRetry429 = formData.get("allowRetry429") === "1";
+  const handwritingMode = formData.get("handwritingMode") === "1";
+  const forceVision =
+    formData.get("forceVision") === "1" ||
+    handwritingMode ||
+    validation.isImage ||
+    (validation.isPdf && isSparseExtractedText(extractedText));
+
+  const pageImages: Array<{ mimeType: string; buffer: Buffer }> = [];
+  for (const [key, value] of formData.entries()) {
+    if (!/^pageImage\d+$/.test(key) || !(value instanceof File)) continue;
+    if (value.size <= 0 || value.size > maxBytes) continue;
+    const pageBuffer = Buffer.from(await value.arrayBuffer());
+    const pageMime =
+      value.type && value.type.startsWith("image/")
+        ? value.type
+        : "image/jpeg";
+    pageImages.push({ mimeType: pageMime, buffer: pageBuffer });
+    if (pageImages.length >= 3) break;
+  }
 
   try {
     const aiBuffer =
@@ -312,7 +332,12 @@ export async function POST(request: NextRequest) {
       customInstruction,
       allowRetry429,
       getMimeTypeForFileName(fileEntry.name),
-      true
+      true,
+      {
+        forceVision,
+        handwritingMode,
+        pageImages: pageImages.length > 0 ? pageImages : undefined,
+      }
     );
 
     const emailType = classifyEmailDocumentType(
@@ -366,19 +391,13 @@ export async function POST(request: NextRequest) {
         }
       );
     }
-    const rawMessage = err instanceof Error ? err.message : "";
+    const rawMessage = err instanceof Error ? err.message.trim() : "";
     const isTimeout = /timeout|časovna omejitev/i.test(rawMessage);
-    const isKnownGeminiError =
-      /Gemini API|OpenAI API|API ključ|ni nastavljen|preobremenjena|omejitev API/i.test(
-        rawMessage
-      );
     return NextResponse.json(
       {
         error: isTimeout
-          ? "Časovna omejitev zahteve (timeout)."
-          : isKnownGeminiError
-          ? rawMessage
-          : "Nepričakovana napaka pri analizi dokumenta.",
+          ? rawMessage || "Časovna omejitev zahteve (timeout)."
+          : rawMessage || "Nepričakovana napaka pri analizi dokumenta.",
         retryable: true,
       },
       { status: isTimeout ? 504 : 500 }
