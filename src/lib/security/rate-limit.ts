@@ -59,15 +59,24 @@ export function checkRateLimit(
   };
 }
 
+function firstHeaderIp(value: string | null): string | null {
+  const first = value?.split(",")[0]?.trim();
+  return first || null;
+}
+
 export function getClientIp(request: Request): string {
-  const vercelForwarded = request.headers.get("x-vercel-forwarded-for");
-  if (vercelForwarded) {
-    const first = vercelForwarded.split(",")[0]?.trim();
-    if (first) return first;
+  if (process.env.VERCEL === "1") {
+    return (
+      firstHeaderIp(request.headers.get("x-vercel-forwarded-for")) ||
+      firstHeaderIp(request.headers.get("x-real-ip")) ||
+      "unknown"
+    );
   }
 
-  const cfConnecting = request.headers.get("cf-connecting-ip")?.trim();
-  if (cfConnecting) return cfConnecting;
+  const vercelForwarded = firstHeaderIp(
+    request.headers.get("x-vercel-forwarded-for")
+  );
+  if (vercelForwarded) return vercelForwarded;
 
   const realIp = request.headers.get("x-real-ip")?.trim();
   if (realIp) return realIp;

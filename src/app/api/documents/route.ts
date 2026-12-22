@@ -10,6 +10,7 @@ import {
 } from "@/lib/schemas/document";
 import { isBrowserOnlyStorage } from "@/lib/runtime-mode";
 import { validateUploadedDocumentBuffer } from "@/lib/security/pdf-validator";
+import { checkRateLimit, getClientIp } from "@/lib/security/rate-limit";
 import {
   SESSION_COOKIE_NAME,
   verifySessionToken,
@@ -61,6 +62,23 @@ export async function POST(request: NextRequest) {
     return NextResponse.json(
       { error: "Nepooblaščen dostop." },
       { status: 401 }
+    );
+  }
+
+  const limitResult = checkRateLimit(
+    `documents-write:${getClientIp(request)}`,
+    120,
+    60 * 1000
+  );
+  if (!limitResult.allowed) {
+    return NextResponse.json(
+      {
+        error: `Preveč zahtev za shranjevanje dokumentov. Poskusite znova čez ${limitResult.retryAfterSeconds} sekund.`,
+      },
+      {
+        status: 429,
+        headers: { "Retry-After": String(limitResult.retryAfterSeconds) },
+      }
     );
   }
 

@@ -4,6 +4,7 @@ import {
   SESSION_COOKIE_NAME,
   verifySessionToken,
 } from "@/lib/security/session";
+import { checkRateLimit, getClientIp } from "@/lib/security/rate-limit";
 import { archiveAndClearLocalLedger } from "@/lib/storage/local-ledger";
 
 export const runtime = "nodejs";
@@ -15,6 +16,23 @@ export async function POST(request: NextRequest) {
     return NextResponse.json(
       { error: "Nepooblaščen dostop." },
       { status: 401 }
+    );
+  }
+
+  const limitResult = checkRateLimit(
+    `archive-clear:${getClientIp(request)}`,
+    5,
+    15 * 60 * 1000
+  );
+  if (!limitResult.allowed) {
+    return NextResponse.json(
+      {
+        error: `Preveč zahtev za praznjenje evidence. Poskusite znova čez ${limitResult.retryAfterSeconds} sekund.`,
+      },
+      {
+        status: 429,
+        headers: { "Retry-After": String(limitResult.retryAfterSeconds) },
+      }
     );
   }
 

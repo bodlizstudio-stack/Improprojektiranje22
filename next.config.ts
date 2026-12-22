@@ -3,7 +3,7 @@ import type { NextConfig } from "next";
 const nextConfig: NextConfig = {
   serverExternalPackages: ["unpdf"],
   experimental: {
-    middlewareClientMaxBodySize: "150mb",
+    middlewareClientMaxBodySize: "55mb",
   },
   async headers() {
     const isProd =
@@ -14,6 +14,9 @@ const nextConfig: NextConfig = {
       { key: "X-Frame-Options", value: "DENY" },
       { key: "Referrer-Policy", value: "no-referrer" },
       { key: "X-DNS-Prefetch-Control", value: "off" },
+      { key: "Cross-Origin-Opener-Policy", value: "same-origin" },
+      { key: "Cross-Origin-Resource-Policy", value: "same-origin" },
+      { key: "X-Permitted-Cross-Domain-Policies", value: "none" },
       {
         key: "Permissions-Policy",
         value: "camera=(), microphone=(), geolocation=()",
@@ -32,6 +35,7 @@ const nextConfig: NextConfig = {
           "frame-ancestors 'none'",
           "base-uri 'self'",
           "form-action 'self'",
+          ...(isProd ? ["upgrade-insecure-requests"] : []),
         ].join("; "),
       },
       ...(isProd
@@ -48,6 +52,10 @@ const nextConfig: NextConfig = {
       {
         source: "/(.*)",
         headers: securityHeaders,
+      },
+      {
+        source: "/api/:path*",
+        headers: [{ key: "Cache-Control", value: "no-store" }],
       },
     ];
   },

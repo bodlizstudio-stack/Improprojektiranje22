@@ -8,10 +8,12 @@ export interface SessionPayload {
 }
 
 function getSessionSecretBytes(): Uint8Array {
-  const secret = process.env.SESSION_SECRET;
-  if (!secret || secret.trim().length < 16) {
+  const secret = process.env.SESSION_SECRET?.trim() ?? "";
+  const minLength =
+    process.env.VERCEL === "1" || process.env.NODE_ENV === "production" ? 32 : 16;
+  if (!secret || secret.length < minLength) {
     throw new Error(
-      "Manjka ali je prekratek okoljski ključ SESSION_SECRET (najmanj 16 znakov)."
+      `Manjka ali je prekratek okoljski ključ SESSION_SECRET (najmanj ${minLength} znakov).`
     );
   }
   return new TextEncoder().encode(secret);
@@ -141,6 +143,9 @@ export async function verifySessionToken(
 }
 
 export function isSecureRequest(request?: Request): boolean {
+  if (process.env.VERCEL === "1") {
+    return true;
+  }
   if (request) {
     const forwardedProto = request.headers.get("x-forwarded-proto");
     if (forwardedProto) {

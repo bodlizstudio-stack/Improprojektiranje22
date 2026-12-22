@@ -114,6 +114,7 @@ import {
   extractTextFromOfficeOrTextBuffer,
 } from "../src/lib/security/text-extractor";
 import { getClientIp } from "../src/lib/security/rate-limit";
+import { isSameOriginMutationRequest } from "../src/lib/security/request-origin";
 import {
   inspectZipArchiveLimits,
   ZipLimitError,
@@ -2580,6 +2581,65 @@ async function run() {
     },
   });
   assert.equal(getClientIp(proxyReq), "real-proxy-ip");
+
+  const prevVercelFlag = process.env.VERCEL;
+  try {
+    process.env.VERCEL = "1";
+    const spoofedForwardedReq = new Request("https://primer.si/api/auth/login", {
+      headers: {
+        "x-forwarded-for": "203.0.113.99",
+        "x-real-ip": "198.51.100.10",
+      },
+    });
+    assert.equal(getClientIp(spoofedForwardedReq), "198.51.100.10");
+
+    const spoofedOnlyReq = new Request("https://primer.si/api/auth/login", {
+      headers: {
+        "x-forwarded-for": "203.0.113.99",
+      },
+    });
+    assert.equal(getClientIp(spoofedOnlyReq), "unknown");
+  } finally {
+    if (prevVercelFlag === undefined) delete process.env.VERCEL;
+    else process.env.VERCEL = prevVercelFlag;
+  }
+
+  // 29.e2 CSRF: ponarejen X-Forwarded-Host ne sme dovoliti tujega izvora
+  assert.equal(
+    isSameOriginMutationRequest({
+      method: "POST",
+      headers: new Headers({
+        host: "improprojektiranje22.vercel.app",
+        origin: "https://evil.example",
+        "x-forwarded-host": "evil.example",
+      }),
+      nextUrl: { host: "improprojektiranje22.vercel.app" },
+    }),
+    false
+  );
+  assert.equal(
+    isSameOriginMutationRequest({
+      method: "POST",
+      headers: new Headers({
+        host: "improprojektiranje22.vercel.app",
+        origin: "https://improprojektiranje22.vercel.app",
+      }),
+      nextUrl: { host: "improprojektiranje22.vercel.app" },
+    }),
+    true
+  );
+  assert.equal(
+    isSameOriginMutationRequest({
+      method: "POST",
+      headers: new Headers({
+        host: "improprojektiranje22.vercel.app",
+        "sec-fetch-site": "cross-site",
+        origin: "https://improprojektiranje22.vercel.app",
+      }),
+      nextUrl: { host: "improprojektiranje22.vercel.app" },
+    }),
+    false
+  );
 
   // 29.f Privzeta hitrost Tier 1 in migracija localStorage
   assert.deepEqual(migrateWorkspaceQueueSpeed({ queueSpeed: "free_safe" }), {
