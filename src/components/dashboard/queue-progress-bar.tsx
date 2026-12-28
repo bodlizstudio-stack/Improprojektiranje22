@@ -59,7 +59,7 @@ export function QueueProgressBar() {
 
   if (showCompletedBanner) {
     return (
-      <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-emerald-200/90 bg-emerald-50/75 px-3 py-2 text-emerald-900 dark:border-emerald-900/60 dark:bg-emerald-950/35 dark:text-emerald-200">
+      <div className="animate-soft-fade flex flex-wrap items-center justify-between gap-3 rounded-lg border border-emerald-200/90 bg-emerald-50/75 px-3 py-1.5 text-emerald-900 dark:border-emerald-900/60 dark:bg-emerald-950/35 dark:text-emerald-200">
         <div className="flex min-w-0 items-center gap-2 text-xs">
           <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-emerald-600 dark:text-emerald-400" />
           <span className="font-semibold">
@@ -79,7 +79,7 @@ export function QueueProgressBar() {
           onClick={dismissBatchTimerSummary}
           title="Skrij povzetek časa obdelave"
           aria-label="Skrij povzetek časa obdelave"
-          className="rounded p-1 text-emerald-700 transition-colors hover:bg-emerald-100 dark:text-emerald-300 dark:hover:bg-emerald-900/40"
+          className="rounded p-0.5 text-emerald-700 transition-colors hover:bg-emerald-100 dark:text-emerald-300 dark:hover:bg-emerald-900/40"
         >
           <X className="h-3.5 w-3.5" />
         </button>
@@ -93,7 +93,7 @@ export function QueueProgressBar() {
 
   return (
     <div
-      className={`flex flex-wrap items-center justify-between gap-3 rounded-lg border px-3 py-2 ${
+      className={`animate-soft-fade flex items-center justify-between gap-3 rounded-lg border px-3 py-1.5 transition-colors duration-200 ${
         queueProgress.paused
           ? "border-amber-200/90 bg-amber-50/50 dark:border-amber-800/60 dark:bg-amber-950/25"
           : "border-slate-200/80 bg-white dark:border-slate-800 dark:bg-[#111113]"
@@ -109,60 +109,51 @@ export function QueueProgressBar() {
         )}
 
         <div className="min-w-0 flex-1">
-          <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs">
-            <span className="font-semibold text-[#0F172A] dark:text-[#FAFAFA]">
+          <div className="flex items-center gap-2 text-[11px]">
+            <span className="shrink-0 font-semibold text-[#0F172A] dark:text-[#FAFAFA]">
               {queueProgress.paused
                 ? `AI na premoru (${completed}/${total})`
                 : queueProgress.cooldownSeconds > 0
-                ? `Omejitev API – nadaljujem čez ${queueProgress.cooldownSeconds} s (${completed}/${total})`
+                ? `Omejitev API – čez ${queueProgress.cooldownSeconds} s (${completed}/${total})`
                 : `AI obdeluje ${Math.min(completed + 1, total)}/${total}`}
             </span>
 
             {batchTimer.status !== "idle" && (
               <span
-                className={`rounded px-1.5 py-0.5 font-mono text-[11px] font-semibold tabular-nums ${
+                className={`shrink-0 rounded px-1.5 py-0.5 font-mono text-[10px] font-semibold tabular-nums ${
                   queueProgress.paused
                     ? "bg-amber-100/90 text-amber-900 dark:bg-amber-950/60 dark:text-amber-200"
                     : "bg-[#0F766E]/10 text-[#0F766E] dark:bg-[#14B8A6]/15 dark:text-[#2DD4BF]"
                 }`}
               >
-                Skupaj: {batchElapsedText}
-                {queueProgress.paused ? " (ustavljeno)" : ""}
+                {batchElapsedText}
+                {queueProgress.paused ? " (pavza)" : ""}
               </span>
             )}
 
             {queueProgress.currentFileName &&
               !queueProgress.paused &&
               queueProgress.cooldownSeconds === 0 && (
-                <>
-                  {queueProgress.currentProcessingStartedAt !== null && (
-                    <span className="rounded bg-sky-100 px-1.5 py-0.5 font-mono text-[10px] font-semibold tabular-nums text-sky-700 dark:bg-sky-950/60 dark:text-sky-300">
-                      trenutni:{" "}
-                      {formatElapsedSeconds(
+                <span className="min-w-0 truncate font-mono text-[11px] text-slate-500 dark:text-zinc-400">
+                  {queueProgress.currentFileName}
+                  {queueProgress.currentProcessingStartedAt !== null
+                    ? ` · ${formatElapsedSeconds(
                         queueProgress.currentProcessingStartedAt,
                         nowMs
-                      )}
-                    </span>
-                  )}
-                  <span className="max-w-[240px] truncate font-mono text-[11px] text-slate-500 dark:text-zinc-400">
-                    · {queueProgress.currentFileName}
-                  </span>
-                </>
+                      )}`
+                    : ""}
+                </span>
               )}
-
-            <span className="text-[11px] text-slate-400 dark:text-zinc-500">
-              · Premor {(queueProgress.currentDelayMs / 1000).toFixed(1)} s
-            </span>
           </div>
 
-          <div className="mt-1.5 h-1.5 w-full overflow-hidden rounded-full bg-slate-100 dark:bg-zinc-800">
+          <div className="mt-1 h-1 w-full overflow-hidden rounded-full bg-slate-100 dark:bg-zinc-800">
             <div
-              className={`h-full rounded-full transition-all duration-300 ${
+              className={`h-full rounded-full transition-[width] duration-300 ease-out ${
                 queueProgress.paused || queueProgress.cooldownSeconds > 0
                   ? "bg-amber-500"
                   : "bg-[#0F766E] dark:bg-[#14B8A6]"
               }`}
-              style={{ width: `${percent}%` }}
+              style={{ width: `${Math.max(percent, completed === 0 && queueProgress.active ? 3 : 0)}%` }}
             />
           </div>
         </div>
@@ -171,7 +162,7 @@ export function QueueProgressBar() {
       <button
         type="button"
         onClick={queueProgress.paused ? resumeQueue : pauseQueue}
-        className="inline-flex shrink-0 items-center gap-1.5 rounded-md border border-slate-200/80 bg-[#F8FAFC] px-2.5 py-1 text-[11px] font-medium text-slate-700 transition-colors hover:border-[#0F766E]/50 hover:text-[#0F766E] dark:border-slate-800 dark:bg-[#09090B] dark:text-zinc-200 dark:hover:text-[#2DD4BF]"
+        className="inline-flex shrink-0 items-center gap-1 rounded-md border border-slate-200/80 bg-[#F8FAFC] px-2.5 py-1 text-[11px] font-medium text-slate-700 transition-colors hover:border-[#0F766E]/50 hover:text-[#0F766E] dark:border-slate-800 dark:bg-[#09090B] dark:text-zinc-200 dark:hover:text-[#2DD4BF]"
       >
         {queueProgress.paused ? (
           <>

@@ -3,7 +3,11 @@
 import {
   AlertCircle,
   Archive,
+  ArrowDown,
+  ArrowUp,
+  ArrowUpDown,
   ArrowUpRight,
+  CalendarClock,
   CheckCircle2,
   ChevronLeft,
   ChevronRight,
@@ -26,6 +30,7 @@ import {
   useDocumentStore,
   type WorkspaceDocument,
 } from "@/context/document-store";
+import { useToast } from "@/context/toast-store";
 import {
   formatCurrencyAmount,
   generateDocumentFilename,
@@ -33,6 +38,8 @@ import {
   getTodaySlovenianDate,
   isOutgoingDocumentType,
   normalizeCurrencyCode,
+  selectDocumentsForTerminskiPlan,
+  slovenianDateToUtcDate,
   VRSTE_DOKUMENTOV,
 } from "@/lib/schemas/document";
 import { getMimeTypeForFileName } from "@/lib/security/pdf-validator";
@@ -43,6 +50,20 @@ import {
 } from "@/lib/zip-builder";
 
 const PAGE_SIZE = 50;
+
+function formatRokCount(count: number): string {
+  const mod100 = count % 100;
+  const mod10 = count % 10;
+  if (mod100 === 1) return `${count} rok`;
+  if (mod100 === 2) return `${count} roka`;
+  if (mod100 === 3 || mod100 === 4) return `${count} roki`;
+  if (mod10 === 1 && mod100 !== 11) return `${count} rok`;
+  if (mod10 === 2 && mod100 !== 12) return `${count} roka`;
+  if ((mod10 === 3 || mod10 === 4) && mod100 !== 13 && mod100 !== 14) {
+    return `${count} roki`;
+  }
+  return `${count} rokov`;
+}
 
 function triggerBlobDownload(blob: Blob, filename: string) {
   const url = URL.createObjectURL(blob);
@@ -57,9 +78,11 @@ function triggerBlobDownload(blob: Blob, filename: string) {
 
 export function LedgerView() {
   const router = useRouter();
+  const { showToast } = useToast();
   const {
     confirmedDocuments,
     companies,
+    geminiModel,
     linkedExcel,
     appendingToLinkedExcel,
     appendConfirmedRowsToLinkedExcel,
@@ -77,6 +100,20 @@ export function LedgerView() {
   );
 
   const [search, setSearch] = useState("");
+  const [generatingPlan, setGeneratingPlan] = useState(false);
+  const [planElapsedSeconds, setPlanElapsedSeconds] = useState(0);
+  const [sortKey, setSortKey] = useState<
+    | "id"
+    | "vkljuciVTerminskiPlan"
+    | "datumPrejema"
+    | "datumDokumenta"
+    | "vrstaDokumenta"
+    | "podjetje"
+    | "naslovnik"
+    | "bruto"
+    | "placano"
+  >("id");
+  const [sortDir, setSortDir] = useState<"asc" | "desc">("asc");
   const [filterType, setFilterType] = useState<string>("ALL");
   const [filterCompany, setFilterCompany] = useState<string>("ALL");
   const [filterPaid, setFilterPaid] = useState<string>("ALL");
@@ -101,11 +138,97 @@ export function LedgerView() {
 
   useEffect(() => {
     setPage(1);
-  }, [search, filterType, filterCompany, filterPaid]);
+  }, [search, filterType, filterCompany, filterPaid, sortKey, sortDir]);
+
+  const handleSort = (
+    key:
+      | "id"
+      | "vkljuciVTerminskiPlan"
+      | "datumPrejema"
+      | "datumDokumenta"
+      | "vrstaDokumenta"
+      | "podjetje"
+      | "naslovnik"
+      | "bruto"
+      | "placano"
+  ) => {
+    if (sortKey === key) {
+      setSortDir((prev) => (prev === "asc" ? "desc" : "asc"));
+    } else {
+      setSortKey(key);
+      setSortDir(
+        key === "datumDokumenta" ||
+          key === "datumPrejema" ||
+          key === "vkljuciVTerminskiPlan"
+          ? "desc"
+          : "asc"
+      );
+    }
+  };
+
+  const SortHeaderButton = ({
+    label,
+    column,
+    align = "left",
+    icon,
+    title,
+  }: {
+    label: string;
+    column:
+      | "id"
+      | "vkljuciVTerminskiPlan"
+      | "datumPrejema"
+      | "datumDokumenta"
+      | "vrstaDokumenta"
+      | "podjetje"
+      | "naslovnik"
+      | "bruto"
+      | "placano";
+    align?: "left" | "center" | "right";
+    icon?: React.ReactNode;
+    title?: string;
+  }) => {
+    const active = sortKey === column;
+    return (
+      <button
+        type="button"
+        onClick={() => handleSort(column)}
+        title={title || `Razvrsti po stolpcu ${label}`}
+        className={`inline-flex items-center gap-1 uppercase tracking-wider transition-colors hover:text-[#0F766E] dark:hover:text-[#2DD4BF] ${
+          align === "right" ? "ml-auto" : align === "center" ? "mx-auto" : ""
+        } ${active ? "text-[#0F766E] dark:text-[#2DD4BF]" : ""}`}
+      >
+        {icon}
+        <span>{label}</span>
+        {active ? (
+          sortDir === "asc" ? (
+            <ArrowUp className="h-3 w-3 shrink-0" />
+          ) : (
+            <ArrowDown className="h-3 w-3 shrink-0" />
+          )
+        ) : (
+          <ArrowUpDown className="h-3 w-3 shrink-0 opacity-45" />
+        )}
+      </button>
+    );
+  };
+
+  useEffect(() => {
+    if (!generatingPlan) {
+      setPlanElapsedSeconds(0);
+      return;
+    }
+    const startedAt = Date.now();
+    setPlanElapsedSeconds(0);
+    const id = setInterval(() => {
+      setPlanElapsedSeconds(Math.max(1, Math.floor((Date.now() - startedAt) / 1000)));
+    }, 1000);
+    return () => clearInterval(id);
+  }, [generatingPlan]);
 
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase();
-    return confirmedDocuments.filter((doc) => {
+    const matched = confirmedDocuments.filter((doc) => {
       const m = doc.metadata;
       if (filterType !== "ALL" && m.vrstaDokumenta !== filterType) return false;
       if (filterCompany !== "ALL" && m.podjetje !== filterCompany) return false;
@@ -127,6 +250,42 @@ export function LedgerView() {
         generatedName.includes(q)
       );
     });
+
+    const dir = sortDir === "asc" ? 1 : -1;
+    return [...matched].sort((a, b) => {
+      const ma = a.metadata;
+      const mb = b.metadata;
+      if (sortKey === "id") {
+        return (ma.id - mb.id) * dir;
+      }
+      if (sortKey === "vkljuciVTerminskiPlan") {
+        const va = ma.vkljuciVTerminskiPlan ? 1 : 0;
+        const vb = mb.vkljuciVTerminskiPlan ? 1 : 0;
+        return va !== vb ? (va - vb) * dir : ma.id - mb.id;
+      }
+      if (sortKey === "datumPrejema" || sortKey === "datumDokumenta") {
+        const da = slovenianDateToUtcDate(ma[sortKey] || "");
+        const db = slovenianDateToUtcDate(mb[sortKey] || "");
+        if (!da && !db) return (ma.id - mb.id) * dir;
+        if (!da) return 1;
+        if (!db) return -1;
+        const diff = da.getTime() - db.getTime();
+        return diff !== 0 ? diff * dir : ma.id - mb.id;
+      }
+      if (sortKey === "bruto") {
+        const ba = ma.bruto;
+        const bb = mb.bruto;
+        if (ba === null && bb === null) return ma.id - mb.id;
+        if (ba === null) return 1;
+        if (bb === null) return -1;
+        const diff = ba - bb;
+        return diff !== 0 ? diff * dir : ma.id - mb.id;
+      }
+      const sa = String(ma[sortKey] ?? "");
+      const sb = String(mb[sortKey] ?? "");
+      const cmp = sa.localeCompare(sb, "sl");
+      return cmp !== 0 ? cmp * dir : ma.id - mb.id;
+    });
   }, [
     confirmedDocuments,
     search,
@@ -134,7 +293,15 @@ export function LedgerView() {
     filterCompany,
     filterPaid,
     activeFilenameOptions,
+    sortKey,
+    sortDir,
   ]);
+
+  const selectedPlanDocs = useMemo(
+    () => selectDocumentsForTerminskiPlan(filtered, (d) => d.metadata),
+    [filtered]
+  );
+  const selectedPlanCount = selectedPlanDocs.length;
 
   const totals = useMemo(() => {
     const invoiceCount = filtered.filter(
@@ -236,12 +403,19 @@ export function LedgerView() {
       const fallbackName = linkedExcel
         ? `INPRO_GROUP_evidenca_posodobljeno_${today}.xlsx`
         : `INPRO_GROUP_evidenca_${today}.xlsx`;
-      triggerBlobDownload(blob, filenameMatch?.[1] || fallbackName);
+      const filename = filenameMatch?.[1] || fallbackName;
+      triggerBlobDownload(blob, filename);
+      showToast({
+        title: "Excel evidenca izvožena",
+        description: `${filename} (${targetDocs.length} zapisov)`,
+        tone: "success",
+      });
       return true;
     } catch (err) {
-      setExportError(
-        err instanceof Error ? err.message : "Napaka pri izvozu v Excel."
-      );
+      const msg =
+        err instanceof Error ? err.message : "Napaka pri izvozu v Excel.";
+      setExportError(msg);
+      showToast({ title: "Izvoz ni uspel", description: msg, tone: "error" });
       return false;
     } finally {
       setExportingExcel(false);
@@ -369,11 +543,15 @@ export function LedgerView() {
         const blob = await response.blob();
         const disposition = response.headers.get("content-disposition") || "";
         const filenameMatch = /filename="([^"]+)"/i.exec(disposition);
-        triggerBlobDownload(
-          blob,
+        const zipName =
           filenameMatch?.[1] ||
-            `INPRO_GROUP_preimenovani_${getTodaySlovenianDate()}.zip`
-        );
+          `INPRO_GROUP_preimenovani_${getTodaySlovenianDate()}.zip`;
+        triggerBlobDownload(blob, zipName);
+        showToast({
+          title: "ZIP arhiv pripravljen",
+          description: zipName,
+          tone: "success",
+        });
         return;
       }
 
@@ -433,10 +611,13 @@ export function LedgerView() {
         compression: "DEFLATE",
         compressionOptions: { level: 6 },
       });
-      triggerBlobDownload(
-        blob,
-        `INPRO_GROUP_preimenovani_${getTodaySlovenianDate()}.zip`
-      );
+      const browserZipName = `INPRO_GROUP_preimenovani_${getTodaySlovenianDate()}.zip`;
+      triggerBlobDownload(blob, browserZipName);
+      showToast({
+        title: "ZIP arhiv pripravljen",
+        description: `${browserZipName} (${entries.length} datotek)`,
+        tone: "success",
+      });
     } catch (err) {
       setExportError(
         err instanceof Error ? err.message : "Napaka pri pripravi ZIP arhiva."
@@ -444,6 +625,15 @@ export function LedgerView() {
     } finally {
       setExportingZip(false);
     }
+  };
+
+  const handleGenerateTerminskiPlan = () => {
+    showToast({
+      title: "Terminski plan je še v delu.",
+      description: "Terminski plan je še v delu in bo kmalu na voljo.",
+      tone: "info",
+      durationMs: 4000,
+    });
   };
 
   return (
@@ -459,11 +649,25 @@ export function LedgerView() {
           <p className="text-xs text-slate-500 dark:text-zinc-400">
             {storageMode === "browser"
               ? "Pregled potrjenih dokumentov v brskalniku. Excel in preimenovane datoteke (.zip / posamezne) se prenašajo neposredno v mapo Prenosi (Downloads)."
-              : "Pregled potrjenih dokumentov, filtriranje in generiranje Excel evidence ter ZIP arhiva."}
+              : "Pregled potrjenih dokumentov, filtriranje in generiranje Excel evidence, terminskega plana ter ZIP arhiva."}
           </p>
         </div>
 
         <div className="flex flex-wrap items-center gap-2.5">
+          <button
+            type="button"
+            onClick={handleGenerateTerminskiPlan}
+            title="Terminski plan je še v delu in bo kmalu na voljo."
+            aria-label="Naredi terminski plan – Še v delu"
+            className="inline-flex items-center gap-2 rounded-lg border border-slate-300/90 bg-slate-100/90 px-4 py-2 text-xs font-semibold text-slate-700 shadow-sm transition-all duration-200 ease-out hover:bg-slate-200/80 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-200 dark:hover:bg-zinc-800"
+          >
+            <CalendarClock className="h-4 w-4 text-amber-600 dark:text-amber-400" />
+            <span>Naredi terminski plan</span>
+            <span className="rounded-full border border-amber-300/80 bg-amber-100 px-2 py-0.5 text-[10px] font-semibold text-amber-800 dark:border-amber-700/60 dark:bg-amber-950/70 dark:text-amber-300">
+              Še v delu
+            </span>
+          </button>
+
           <button
             type="button"
             disabled={
@@ -473,9 +677,22 @@ export function LedgerView() {
                 ? confirmedDocuments.length === 0
                 : filtered.length === 0)
             }
-            onClick={() => {
+            onClick={async () => {
               if (linkedExcel) {
-                void appendConfirmedRowsToLinkedExcel();
+                const res = await appendConfirmedRowsToLinkedExcel();
+                if (res.ok) {
+                  showToast({
+                    title: "Dodano v obstoječi Excel",
+                    description: `${res.count ?? 0} vrstic uspešno dopisanih.`,
+                    tone: "success",
+                  });
+                } else if (res.error) {
+                  showToast({
+                    title: "Dodajanje v Excel ni uspelo",
+                    description: res.error,
+                    tone: "error",
+                  });
+                }
                 return;
               }
               void handleExportExcel();
@@ -741,16 +958,41 @@ export function LedgerView() {
             <table className="w-full border-collapse text-left text-xs">
               <thead>
                 <tr className="border-b border-slate-200 bg-[#F8FAFC] text-[11px] font-semibold uppercase tracking-wider text-slate-600 dark:border-[#27272A] dark:bg-[#09090B] dark:text-zinc-400">
-                  <th className="px-3 py-3">ID</th>
-                  <th className="px-3 py-3">Datum</th>
-                  <th className="px-3 py-3">DATUM DOK.</th>
-                  <th className="px-3 py-3">Vrsta</th>
-                  <th className="px-3 py-3">Podjetje (šifra)</th>
+                  <th className="whitespace-nowrap px-3 py-3">
+                    <SortHeaderButton label="ID" column="id" />
+                  </th>
+                  <th className="whitespace-nowrap px-2 py-3 text-center">
+                    <SortHeaderButton
+                      label="PLAN"
+                      column="vkljuciVTerminskiPlan"
+                      align="center"
+                      icon={<CalendarClock className="h-3 w-3 shrink-0" />}
+                      title="Razvrsti po vključitvi v terminski plan"
+                    />
+                  </th>
+                  <th className="whitespace-nowrap px-3 py-3">
+                    <SortHeaderButton label="Datum" column="datumPrejema" />
+                  </th>
+                  <th className="whitespace-nowrap px-3 py-3">
+                    <SortHeaderButton label="DATUM DOK." column="datumDokumenta" />
+                  </th>
+                  <th className="whitespace-nowrap px-3 py-3">
+                    <SortHeaderButton label="Vrsta" column="vrstaDokumenta" />
+                  </th>
+                  <th className="whitespace-nowrap px-3 py-3">
+                    <SortHeaderButton label="Podjetje (šifra)" column="podjetje" />
+                  </th>
                   <th className="px-3 py-3">Št. fakture</th>
-                  <th className="px-3 py-3">Naslovnik</th>
+                  <th className="whitespace-nowrap px-3 py-3">
+                    <SortHeaderButton label="Naslovnik" column="naslovnik" />
+                  </th>
                   <th className="px-3 py-3">Vrsta storitve</th>
-                  <th className="px-3 py-3 text-right">Bruto</th>
-                  <th className="px-3 py-3">Plačano</th>
+                  <th className="whitespace-nowrap px-3 py-3 text-right">
+                    <SortHeaderButton label="Bruto" column="bruto" align="right" />
+                  </th>
+                  <th className="whitespace-nowrap px-3 py-3">
+                    <SortHeaderButton label="Plačano" column="placano" />
+                  </th>
                   <th className="px-3 py-3">Ime datoteke</th>
                   <th className="px-3 py-3 text-right">Dejanja</th>
                 </tr>
@@ -776,6 +1018,28 @@ export function LedgerView() {
                     >
                       <td className="whitespace-nowrap px-3 py-2.5 font-mono font-semibold text-[#0F766E] dark:text-[#2DD4BF]">
                         {m.id}
+                      </td>
+                      <td className="whitespace-nowrap px-2 py-2.5 text-center">
+                        <label
+                          title={
+                            m.vkljuciVTerminskiPlan
+                              ? "Odstrani iz terminskega plana"
+                              : "Dodaj v terminski plan"
+                          }
+                          className="inline-flex cursor-pointer items-center justify-center rounded p-1 hover:bg-[#0F766E]/10 dark:hover:bg-[#14B8A6]/15"
+                        >
+                          <input
+                            type="checkbox"
+                            aria-label={`Dodaj dokument ${m.id} v terminski plan`}
+                            checked={Boolean(m.vkljuciVTerminskiPlan)}
+                            onChange={() =>
+                              updateDocumentMetadata(doc.uid, {
+                                vkljuciVTerminskiPlan: !m.vkljuciVTerminskiPlan,
+                              })
+                            }
+                            className="h-3.5 w-3.5 cursor-pointer rounded border-slate-300 text-[#0F766E] focus:ring-[#0F766E]"
+                          />
+                        </label>
                       </td>
                       <td className="whitespace-nowrap px-3 py-2.5 font-mono text-slate-600 dark:text-zinc-300">
                         {m.datumPrejema}
@@ -1060,6 +1324,11 @@ export function LedgerView() {
           setEditSuccessBanner(
             `Spremembe za dokument #${docId} so shranjene.`
           );
+          showToast({
+            title: "Spremembe shranjene",
+            description: `Dokument #${docId} je bil posodobljen.`,
+            tone: "success",
+          });
         }}
       />
     </div>

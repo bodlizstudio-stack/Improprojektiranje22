@@ -15,6 +15,78 @@ export type PlacanoValue = (typeof PLACANO_VALUES)[number];
 export const ZALOZENA_VALUES = ["", "založena sredstva"] as const;
 export type ZalozenaValue = (typeof ZALOZENA_VALUES)[number];
 
+/**
+ * Očisti kratko 3-besedno oznako naloge: brez podčrtajev, prelomov vrstic,
+ * odvečnih presledkov in robnih ločil, v VELIKIH TISKANIH ČRKAH do največ maxLength znakov.
+ */
+export function cleanNaloga3Besede(
+  value?: string | null,
+  maxLength = 45
+): string {
+  if (!value) return "";
+  const cleaned = value
+    .replace(/[\r\n\t_]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim()
+    .replace(/^[,.;:!?•\-–—"'`]+|[,.;:!?•\-–—"'`]+$/g, "")
+    .trim()
+    .toUpperCase();
+  if (!cleaned) return "";
+  if (cleaned.length <= maxLength) return cleaned;
+  const sliced = cleaned.slice(0, maxLength);
+  const lastSpace = sliced.lastIndexOf(" ");
+  if (lastSpace > Math.floor(maxLength * 0.45)) {
+    return sliced
+      .slice(0, lastSpace)
+      .replace(/[,.;:!?•\-–—"'`\s]+$/g, "")
+      .trim();
+  }
+  return sliced.replace(/[,.;:!?•\-–—"'`\s]+$/g, "").trim();
+}
+
+/**
+ * Očisti ime odgovorne osebe / izvajalca (brez podčrtajev in prelomov vrstic, VELIKE ČRKE).
+ */
+export function cleanOdgovornaOseba(
+  value?: string | null,
+  maxLength = 80
+): string {
+  if (!value) return "";
+  const cleaned = value
+    .replace(/[\r\n\t_]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim()
+    .replace(/^[,.;:!?•\-–—"'`]+|[,.;:!?•\-–—"'`]+$/g, "")
+    .trim()
+    .toUpperCase();
+  if (!cleaned) return "";
+  if (cleaned.length <= maxLength) return cleaned;
+  return cleaned.slice(0, maxLength).replace(/[,;\s]+$/g, "").trim();
+}
+
+/**
+ * Očisti povzetek naloge: odstrani prelome vrstic/tabulatorje, združi presledke
+ * in lepo skrajša na meji besede do največ maxLength znakov.
+ */
+export function cleanPovzetekNaloge(
+  value?: string | null,
+  maxLength = 260
+): string {
+  if (!value) return "";
+  const cleaned = value
+    .replace(/[\r\n\t]+/g, " ")
+    .replace(/\s{2,}/g, " ")
+    .trim();
+  if (!cleaned) return "";
+  if (cleaned.length <= maxLength) return cleaned;
+  const sliced = cleaned.slice(0, maxLength);
+  const lastSpace = sliced.lastIndexOf(" ");
+  if (lastSpace > Math.floor(maxLength * 0.5)) {
+    return sliced.slice(0, lastSpace).replace(/[,;\s]+$/g, "").trim();
+  }
+  return sliced.replace(/[,;\s]+$/g, "").trim();
+}
+
 export const VALUTE_DOKUMENTOV = ["EUR", "USD"] as const;
 export type ValutaDokumenta = (typeof VALUTE_DOKUMENTOV)[number];
 export const DEFAULT_VALUTA: ValutaDokumenta = "EUR";
@@ -220,8 +292,7 @@ function isLegacyDesignCompany(company: CompanyOption): boolean {
   const code = company.code.trim();
   const name = company.name.trim().toUpperCase();
   if (code === "5") return false;
-  if (code === "3") return true;
-  if (code === "1" || code === "4") {
+  if (code === "1" || code === "3" || code === "4") {
     return LEGACY_DESIGN_NAMES.has(name);
   }
   return false;
@@ -1122,6 +1193,8 @@ export const DocumentMetadataSchema = z
     valuta: CurrencyFieldSchema.default(DEFAULT_VALUTA),
     placano: z.enum(PLACANO_VALUES).default(""),
     zalozenaSredstva: z.enum(ZALOZENA_VALUES).default(""),
+    vkljuciVTerminskiPlan: z.boolean().default(false),
+    imeDatotekePoMeri: z.string().trim().max(180).optional(),
     fileExtension: z.string().trim().max(16).nullable().optional(),
   })
   .superRefine((doc, ctx) => {
@@ -1252,6 +1325,30 @@ function normalizeOutputExtension(ext?: string | null): string {
 }
 
 /**
+ * Sestavi varno ime datoteke iz ročnega vnosa.
+ * Odstrani pot, nedovoljene znake in ohrani izvirno končnico dokumenta.
+ * Prazen ali neveljaven vnos vrne prazen niz, da se uporabi samodejno ime.
+ */
+export function resolveCustomDocumentFilename(
+  customName: string | null | undefined,
+  fileExtension?: string | null
+): string {
+  const raw = (customName ?? "").trim();
+  if (!raw) return "";
+
+  const outputExt = normalizeOutputExtension(fileExtension);
+  let stem = raw.replace(/^.*[\\/]/, "");
+  if (stem.toLowerCase().endsWith(outputExt)) {
+    stem = stem.slice(0, -outputExt.length);
+  } else {
+    stem = stem.replace(/\.[a-z0-9]{1,12}$/i, "");
+  }
+  stem = sanitizeFilenameSegment(stem).replace(/^[.\-\s]+|[.\s]+$/g, "");
+  if (!stem) return "";
+  return `${stem}${outputExt}`;
+}
+
+/**
  * Deterministično sestavi ime datoteke po strogem pravilu podjetja INPRO GROUP
  * ali po izbirni predlogi po meri, kadar je ta aktivna:
  * - Izhodni (I_RAČUN, DOPIS): ..._izdano dne {datumDokumenta || datumPrejema}.{ext}
@@ -1277,10 +1374,19 @@ export function generateDocumentFilename(
     mesecObracuna?: string;
     placano?: string;
     zalozenaSredstva?: string;
+    imeDatotekePoMeri?: string | null;
     fileExtension?: string | null;
   },
   options?: FilenameRenderOptions
 ): string {
+  const customFilename = resolveCustomDocumentFilename(
+    doc.imeDatotekePoMeri,
+    doc.fileExtension
+  );
+  if (customFilename) {
+    return customFilename;
+  }
+
   const outputExt = normalizeOutputExtension(doc.fileExtension);
   const idPart = sanitizeFilenameSegment(String(doc.id || ""));
   const vrstaPart = sanitizeFilenameSegment(doc.vrstaDokumenta);
@@ -1506,8 +1612,20 @@ export const ExportZipDraftDocumentSchema = z.object({
   valuta: CurrencyFieldSchema.default(DEFAULT_VALUTA),
   placano: z.enum(PLACANO_VALUES).default(""),
   zalozenaSredstva: z.enum(ZALOZENA_VALUES).default(""),
+  vkljuciVTerminskiPlan: z.boolean().default(false),
+  imeDatotekePoMeri: z.string().trim().max(180).optional(),
   fileExtension: z.string().trim().max(16).nullable().optional(),
 });
+
+/**
+ * Izbere izključno dokumente, ki jih je uporabnik ročno obkljukal za Terminski plan.
+ */
+export function selectDocumentsForTerminskiPlan<T>(
+  items: readonly T[],
+  getMeta: (item: T) => { vkljuciVTerminskiPlan?: boolean }
+): T[] {
+  return items.filter((item) => Boolean(getMeta(item).vkljuciVTerminskiPlan));
+}
 
 export const ExportZipDraftManifestItemSchema = z.object({
   fileKey: z.string().min(1),

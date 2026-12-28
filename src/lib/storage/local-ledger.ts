@@ -28,6 +28,8 @@ export interface LocalDocumentRecord {
   valuta?: ValutaDokumenta;
   placano: DocumentMetadata["placano"];
   zalozenaSredstva: DocumentMetadata["zalozenaSredstva"];
+  vkljuciVTerminskiPlan?: boolean;
+  imeDatotekePoMeri?: string;
   originalFileName: string;
   generatedFileName: string;
   fileExtension?: string;
@@ -105,6 +107,11 @@ export async function readLedger(
               ? String((doc as { datumIzdaje?: unknown }).datumIzdaje)
               : "",
           valuta: normalizeCurrencyCode(doc.valuta),
+          vkljuciVTerminskiPlan: Boolean(doc.vkljuciVTerminskiPlan),
+          imeDatotekePoMeri:
+            typeof doc.imeDatotekePoMeri === "string"
+              ? doc.imeDatotekePoMeri
+              : "",
         }))
       : [];
     return {
@@ -214,7 +221,9 @@ export async function findLocalDocument(
 
 export async function upsertLocalDocument(
   input: {
-    metadata: DocumentMetadata;
+    metadata: Omit<DocumentMetadata, "vkljuciVTerminskiPlan"> & {
+      vkljuciVTerminskiPlan?: boolean;
+    };
     originalFileName: string;
     generatedFileName: string;
     localArchiveRelPath: string | null;
@@ -255,6 +264,8 @@ export async function upsertLocalDocument(
       valuta: normalizeCurrencyCode(input.metadata.valuta),
       placano: input.metadata.placano,
       zalozenaSredstva: input.metadata.zalozenaSredstva,
+      vkljuciVTerminskiPlan: Boolean(input.metadata.vkljuciVTerminskiPlan),
+      imeDatotekePoMeri: input.metadata.imeDatotekePoMeri ?? "",
       originalFileName: input.originalFileName,
       generatedFileName: input.generatedFileName,
       fileExtension:

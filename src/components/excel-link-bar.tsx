@@ -50,7 +50,8 @@ export function ExcelLinkBar({
       ref={inputRef}
       type="file"
       accept=".xlsx,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
-      className="hidden"
+      className="sr-only"
+      tabIndex={-1}
       onChange={handleFileSelected}
     />
   );

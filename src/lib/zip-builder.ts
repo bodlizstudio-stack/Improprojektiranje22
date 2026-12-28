@@ -22,10 +22,12 @@ export interface ZipDocumentEntry {
     podjetje: string;
     sifraPodjetja?: string;
     datumPrejema: string;
+    datumDokumenta?: string;
     datumA?: string;
     mesecObracuna?: string;
     placano?: string;
     zalozenaSredstva?: string;
+    imeDatotekePoMeri?: string | null;
     fileExtension?: string | null;
   };
   originalFileName?: string | null;

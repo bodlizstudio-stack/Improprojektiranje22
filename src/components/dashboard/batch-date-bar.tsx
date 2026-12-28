@@ -24,8 +24,10 @@ import {
   getDocumentAttentionReason,
   useDocumentStore,
 } from "@/context/document-store";
+import { useToast } from "@/context/toast-store";
 
 export function BatchDateBar() {
+  const { showToast } = useToast();
   const {
     documents,
     companies,
@@ -105,6 +107,14 @@ export function BatchDateBar() {
     const count = applyBatchDateToUnconfirmed();
     setAppliedCount(count);
     setTimeout(() => setAppliedCount(null), 1800);
+    if (count > 0) {
+      showToast({
+        title: "Datum paketa posodobljen",
+        description: `Uporabljen na ${count} nepotrjenih dokumentih.`,
+        tone: "info",
+        durationMs: 2400,
+      });
+    }
   };
 
   const handleExcelSelected = async (
@@ -113,7 +123,14 @@ export function BatchDateBar() {
     const file = e.target.files?.[0];
     e.target.value = "";
     if (!file) return;
-    await importExistingExcel(file);
+    const nextId = await importExistingExcel(file);
+    if (nextId !== null) {
+      showToast({
+        title: "Excel evidenca povezana",
+        description: `${file.name} · naslednji ID #${nextId}`,
+        tone: "success",
+      });
+    }
   };
 
   return (
@@ -122,7 +139,8 @@ export function BatchDateBar() {
         ref={excelInputRef}
         type="file"
         accept=".xlsx,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
-        className="hidden"
+        className="sr-only"
+        tabIndex={-1}
         onChange={handleExcelSelected}
       />
 
@@ -228,9 +246,24 @@ export function BatchDateBar() {
                 disabled={
                   appendingToLinkedExcel || confirmedDocuments.length === 0
                 }
-                onClick={() => void appendConfirmedRowsToLinkedExcel()}
+                onClick={async () => {
+                  const res = await appendConfirmedRowsToLinkedExcel();
+                  if (res.ok) {
+                    showToast({
+                      title: "Dodano v obstoječi Excel",
+                      description: `${res.count ?? 0} vrstic uspešno dopisanih.`,
+                      tone: "success",
+                    });
+                  } else if (res.error) {
+                    showToast({
+                      title: "Dodajanje v Excel ni uspelo",
+                      description: res.error,
+                      tone: "error",
+                    });
+                  }
+                }}
                 title="Dopiše potrjene vrstice na konec naloženega Excela in ga prenese"
-                className="inline-flex items-center gap-1.5 rounded-md bg-[#0F766E] px-2.5 py-1 text-[11px] font-semibold text-white transition-colors hover:bg-[#0D625B] disabled:cursor-not-allowed disabled:opacity-45 dark:bg-[#14B8A6] dark:text-[#09090B] dark:hover:bg-[#2DD4BF]"
+                className="inline-flex items-center gap-1.5 rounded-md border border-[#0F766E]/40 bg-[#0F766E]/10 px-2.5 py-1 text-[11px] font-semibold text-[#0F766E] transition-colors hover:bg-[#0F766E]/15 disabled:cursor-not-allowed disabled:opacity-45 dark:border-[#14B8A6]/40 dark:bg-[#14B8A6]/15 dark:text-[#2DD4BF] dark:hover:bg-[#14B8A6]/25"
               >
                 {appendingToLinkedExcel ? (
                   <Loader2 className="h-3.5 w-3.5 animate-spin" />
@@ -272,14 +305,13 @@ export function BatchDateBar() {
                 ? "Zaporedno shrani vse obdelane nepotrjene dokumente v evidenco v brskalniku (pripravljeno za prenos v Prenosi)"
                 : "Zaporedno shrani vse obdelane nepotrjene dokumente v evidenco in lokalni arhiv"
             }
-            className="inline-flex items-center gap-1.5 rounded-md bg-[#0F766E] px-2.5 py-1 text-[11px] font-semibold text-white transition-colors hover:bg-[#0D625B] disabled:cursor-not-allowed disabled:opacity-45 dark:bg-[#14B8A6] dark:text-[#09090B] dark:hover:bg-[#2DD4BF]"
+            className="inline-flex items-center gap-1.5 rounded-md bg-[#0F766E] px-3 py-1 text-[11px] font-semibold text-white shadow-sm transition-all duration-200 ease-out hover:bg-[#0D625B] disabled:cursor-not-allowed disabled:opacity-45 dark:bg-[#14B8A6] dark:text-[#09090B] dark:hover:bg-[#2DD4BF]"
           >
             {bulkConfirmState?.running ? (
               <>
                 <Loader2 className="h-3.5 w-3.5 animate-spin" />
                 <span>
-                  Potrjujem {bulkConfirmState.current} /{" "}
-                  {bulkConfirmState.total} ...
+                  {bulkConfirmState.current}/{bulkConfirmState.total}
                 </span>
               </>
             ) : (
@@ -293,7 +325,24 @@ export function BatchDateBar() {
           <button
             type="button"
             disabled={exportableCount === 0 || zipExporting}
-            onClick={() => void downloadWorkspaceZip()}
+            onClick={async () => {
+              const res = await downloadWorkspaceZip();
+              if (res.ok) {
+                showToast({
+                  title: "ZIP arhiv pripravljen",
+                  description: `${res.fileName || "ZIP"} (${res.count ?? exportableCount} datotek)`,
+                  tone: "success",
+                  durationMs: 3000,
+                });
+              } else if (res.error) {
+                showToast({
+                  title: "ZIP prenos ni uspel",
+                  description: res.error,
+                  tone: "error",
+                  durationMs: 4200,
+                });
+              }
+            }}
             title="Prenesi vse pregledane in preimenovane datoteke iz trenutnega paketa v eni ZIP datoteki"
             className="inline-flex items-center gap-1.5 rounded-md border border-slate-200/80 bg-[#F8FAFC] px-2.5 py-1 text-[11px] font-medium text-slate-700 transition-colors hover:border-[#0F766E]/50 hover:text-[#0F766E] disabled:cursor-not-allowed disabled:opacity-45 dark:border-slate-800 dark:bg-[#09090B] dark:text-zinc-200 dark:hover:text-[#2DD4BF]"
           >
@@ -328,10 +377,10 @@ export function BatchDateBar() {
           </button>
 
           <span
-            title="Trenutno število dokumentov v pomnilniku Delovne mize"
+            title={`Trenutno na mizi: ${documents.length} datotek (${confirmedOnDeskCount} potrjenih)`}
             className="rounded-md bg-slate-100 px-2 py-1 font-mono text-[10px] font-medium text-slate-600 dark:bg-zinc-900 dark:text-zinc-400"
           >
-            Na mizi: {documents.length} datotek ({confirmedOnDeskCount} potrjenih)
+            Na mizi: {confirmedOnDeskCount}/{documents.length}
           </span>
 
           <span className="hidden h-4 w-px bg-slate-200/80 dark:bg-slate-800 sm:inline-block" />
@@ -340,17 +389,15 @@ export function BatchDateBar() {
             type="button"
             onClick={() => setRuleModalOpen(true)}
             title="Pravilo poimenovanja in shranjevanja datotek"
-            className={`inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1 text-[11px] font-medium transition-colors ${
+            className={`inline-flex items-center gap-1.5 rounded-md border px-2 py-1 text-[11px] font-medium transition-colors ${
               isCustomRule
                 ? "border-[#0F766E]/40 bg-[#0F766E]/10 text-[#0F766E] dark:border-[#14B8A6]/40 dark:bg-[#14B8A6]/15 dark:text-[#2DD4BF]"
                 : "border-slate-200/80 bg-[#F8FAFC] text-slate-600 hover:border-[#0F766E]/50 hover:text-[#0F766E] dark:border-slate-800 dark:bg-[#09090B] dark:text-zinc-300 dark:hover:text-[#2DD4BF]"
             }`}
           >
             <Wand2 className="h-3 w-3" />
-            <span className="max-w-[200px] truncate">
-              {isCustomRule
-                ? `Po meri: ${filenameRule.template}`
-                : "Poimenovanje: Privzeto"}
+            <span className="max-w-[160px] truncate">
+              {isCustomRule ? "Poimenovanje: Po meri" : "Poimenovanje: Privzeto"}
             </span>
           </button>
 

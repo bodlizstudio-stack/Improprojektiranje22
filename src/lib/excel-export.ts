@@ -15,6 +15,9 @@ export const EXCEL_USD_NUM_FMT = "#,##0.00 $";
 export const DOCUMENT_DATE_COLUMN_HEADER = "DATUM DOKUMENTA";
 export const DOCUMENT_DATE_COLUMN_WIDTH = 17;
 export const DOCUMENT_DATE_NUM_FMT = "dd.mm.yyyy";
+export const DOCUMENT_DATE_COLUMN_NUMBER = 16;
+export const FILENAME_COLUMN_NUMBER = 18;
+export const ZALOZENA_COLUMN_HEADER = "založena s.";
 
 export function excelColumnNumberToLetter(colNumber: number): string {
   let num = Math.max(1, Math.floor(colNumber));
@@ -80,6 +83,51 @@ const ISSUE_DATE_HEADER_PATTERNS = new Set([
 export function isIssueDateHeader(headerValue: unknown): boolean {
   const normalized = normalizeHeaderLabel(headerValue);
   return Boolean(normalized) && ISSUE_DATE_HEADER_PATTERNS.has(normalized);
+}
+
+const ZALOZENA_HEADER_PATTERNS = new Set([
+  "zalozena s",
+  "zalozena sredstva",
+  "zalozena",
+  "zaloz sredstva",
+]);
+
+export function isZalozenaHeader(headerValue: unknown): boolean {
+  const normalized = normalizeHeaderLabel(headerValue);
+  return Boolean(normalized) && ZALOZENA_HEADER_PATTERNS.has(normalized);
+}
+
+export function findHeaderColumnNumber(
+  sheet: ExcelJS.Worksheet,
+  matcher: (headerValue: unknown) => boolean
+): number | null {
+  const row1 = sheet.getRow(1);
+  let found: number | null = null;
+  row1.eachCell({ includeEmpty: false }, (cell, colNumber) => {
+    if (found !== null) return;
+    if (matcher(unwrapExcelCellPrimitive(cell.value))) {
+      found = colNumber;
+    }
+  });
+  return found;
+}
+
+export function findStandardHeaderColumnNumber(
+  sheet: ExcelJS.Worksheet,
+  header: string,
+  key?: string
+): number | null {
+  if (key === "datumDokumenta") {
+    return findHeaderColumnNumber(sheet, isIssueDateHeader);
+  }
+  if (key === "zalozena") {
+    return findHeaderColumnNumber(sheet, isZalozenaHeader);
+  }
+  const expected = normalizeHeaderLabel(header);
+  return findHeaderColumnNumber(
+    sheet,
+    (value) => normalizeHeaderLabel(value) === expected
+  );
 }
 
 export function isExcelRowNonEmpty(row: ExcelJS.Row): boolean {
@@ -155,9 +203,8 @@ export function inspectIssueDateColumn(
   sheet: ExcelJS.Worksheet,
   hasHeaderRow: boolean
 ): IssueDateColumnInfo {
-  const baseMinCols = EXCEL_COLUMNS.length - 1; // 17 (A..Q)
   if (!hasHeaderRow) {
-    const targetColumnNumber = EXCEL_COLUMNS.length;
+    const targetColumnNumber = DOCUMENT_DATE_COLUMN_NUMBER;
     return {
       columnNumber: null,
       header: null,
@@ -193,7 +240,11 @@ export function inspectIssueDateColumn(
     };
   }
 
-  const targetColumnNumber = Math.max(headerCount, baseMinCols) + 1;
+  const zalozenaCol = findHeaderColumnNumber(sheet, isZalozenaHeader);
+  const targetColumnNumber =
+    zalozenaCol !== null
+      ? zalozenaCol + 1
+      : Math.max(headerCount, EXCEL_COLUMNS.length - 1) + 1;
   return {
     columnNumber: null,
     header: null,
@@ -204,10 +255,46 @@ export function inspectIssueDateColumn(
   };
 }
 
+function copyExcelCell(source: ExcelJS.Cell, target: ExcelJS.Cell): void {
+  target.value = source.value;
+  if (source.font) target.font = { ...source.font };
+  if (source.fill) target.fill = { ...source.fill };
+  if (source.border) target.border = { ...source.border };
+  if (source.alignment) target.alignment = { ...source.alignment };
+  if (typeof source.numFmt === "string" && source.numFmt) {
+    target.numFmt = source.numFmt;
+  }
+}
+
+function clearExcelCell(cell: ExcelJS.Cell): void {
+  cell.value = null;
+}
+
+export function insertWorksheetColumn(
+  sheet: ExcelJS.Worksheet,
+  atColNumber: number
+): void {
+  const headerCount = findLastHeaderColumnNumber(sheet.getRow(1));
+  const lastCol = Math.max(headerCount, atColNumber - 1);
+  const lastRow = Math.max(sheet.rowCount, findLastDataRowNumber(sheet), 1);
+
+  for (let col = lastCol; col >= atColNumber; col--) {
+    const sourceWidth = sheet.getColumn(col).width;
+    if (sourceWidth) {
+      sheet.getColumn(col + 1).width = sourceWidth;
+    }
+    for (let rowNumber = 1; rowNumber <= lastRow; rowNumber++) {
+      const row = sheet.getRow(rowNumber);
+      copyExcelCell(row.getCell(col), row.getCell(col + 1));
+      clearExcelCell(row.getCell(col));
+    }
+  }
+}
+
 /**
  * Zagotovi, da obstoječi Excel list vsebuje stolpec DATUM DOKUMENTA.
- * Če stolpca še ni v glavi, ga doda na konec (brez zamikanja obstoječih stolpcev)
- * in kopira slog iz sosednje celice v glavi.
+ * Če stolpca še ni, ga vstavi takoj za stolpcem založena s.
+ * Če stolpec založena s. manjka, ga doda na konec.
  */
 export function ensureIssueDateColumnInSheet(
   sheet: ExcelJS.Worksheet,
@@ -218,8 +305,14 @@ export function ensureIssueDateColumnInSheet(
   let added = false;
 
   if (hasHeaderRow && info.willAddColumn) {
+    if (colNumber <= info.headerCount) {
+      insertWorksheetColumn(sheet, colNumber);
+    }
+
     const headerRow = sheet.getRow(1);
-    const refCol = info.headerCount > 0 ? info.headerCount : 1;
+    const zalozenaCol = findHeaderColumnNumber(sheet, isZalozenaHeader);
+    const refCol =
+      zalozenaCol ?? (info.headerCount > 0 ? info.headerCount : 1);
     const refCell = headerRow.getCell(refCol);
     const newCell = headerRow.getCell(colNumber);
 
@@ -258,7 +351,14 @@ export function ensureIssueDateColumnInSheet(
     issueCol.width = DOCUMENT_DATE_COLUMN_WIDTH;
   }
 
-  const maxColNumber = Math.max(info.headerCount, colNumber, EXCEL_COLUMNS.length);
+  const headerCountAfter = hasHeaderRow
+    ? findLastHeaderColumnNumber(sheet.getRow(1))
+    : EXCEL_COLUMNS.length;
+  const maxColNumber = Math.max(
+    headerCountAfter,
+    colNumber,
+    EXCEL_COLUMNS.length
+  );
   return { columnNumber: colNumber, added, maxColNumber };
 }
 
@@ -342,10 +442,10 @@ export const EXCEL_COLUMNS = [
   { header: "ddv", key: "ddv", width: 14 },
   { header: "bruto", key: "bruto", width: 14 },
   { header: "plačano", key: "placano", width: 13 },
-  { header: "založena s.", key: "zalozena", width: 18 },
+  { header: ZALOZENA_COLUMN_HEADER, key: "zalozena", width: 18 },
+  { header: DOCUMENT_DATE_COLUMN_HEADER, key: "datumDokumenta", width: DOCUMENT_DATE_COLUMN_WIDTH },
   { header: "podjetje", key: "podjetje", width: 30 },
   { header: "IME DATOTEKE", key: "imeDatoteke", width: 64 },
-  { header: DOCUMENT_DATE_COLUMN_HEADER, key: "datumDokumenta", width: DOCUMENT_DATE_COLUMN_WIDTH },
 ] as const;
 
 export type RowCellTuple = [
@@ -364,9 +464,9 @@ export type RowCellTuple = [
   number | null,
   string,
   string,
-  string,
-  string,
   Date | string,
+  string,
+  string,
 ];
 
 export function sanitizeExcelCellText(value: string): string {
@@ -377,8 +477,15 @@ export function sanitizeExcelCellText(value: string): string {
   return value;
 }
 
+export type ExcelDocumentInput = Omit<
+  DocumentMetadata,
+  "vkljuciVTerminskiPlan"
+> & {
+  vkljuciVTerminskiPlan?: boolean;
+};
+
 export function buildDocumentRowValues(
-  doc: DocumentMetadata,
+  doc: ExcelDocumentInput,
   filenameOptions?: FilenameRenderOptions
 ): RowCellTuple {
   const datumAUtil =
@@ -404,10 +511,38 @@ export function buildDocumentRowValues(
     doc.bruto ?? null,
     sanitizeExcelCellText(doc.placano || ""),
     sanitizeExcelCellText(doc.zalozenaSredstva || ""),
+    slovenianDateToUtcDate(doc.datumDokumenta || "") ?? "",
     sanitizeExcelCellText(doc.podjetje),
     sanitizeExcelCellText(generateDocumentFilename(doc, filenameOptions)),
-    slovenianDateToUtcDate(doc.datumDokumenta || "") ?? "",
   ];
+}
+
+export function writeDocumentRowToSheet(
+  sheet: ExcelJS.Worksheet,
+  row: ExcelJS.Row,
+  doc: ExcelDocumentInput,
+  filenameOptions: FilenameRenderOptions | undefined,
+  hasHeaderRow: boolean,
+  issueDateColNumber: number,
+  issueDateTemplateCell?: ExcelJS.Cell | null
+): void {
+  const values = buildDocumentRowValues(doc, filenameOptions);
+
+  EXCEL_COLUMNS.forEach((col, idx) => {
+    if (col.key === "datumDokumenta") return;
+    let colNumber = idx + 1;
+    if (hasHeaderRow) {
+      const found = findStandardHeaderColumnNumber(sheet, col.header, col.key);
+      if (found) colNumber = found;
+    }
+    row.getCell(colNumber).value = values[idx];
+  });
+
+  writeIssueDateToCell(
+    row.getCell(issueDateColNumber),
+    doc.datumDokumenta,
+    issueDateTemplateCell
+  );
 }
 
 export function styleDataRow(
@@ -415,11 +550,13 @@ export function styleDataRow(
   isEven: boolean,
   applyZebra: boolean,
   templateRow?: ExcelJS.Row | null,
-  valuta?: ValutaDokumenta | string | null
+  valuta?: ValutaDokumenta | string | null,
+  issueDateColNumber: number = DOCUMENT_DATE_COLUMN_NUMBER,
+  maxColNumber: number = EXCEL_COLUMNS.length
 ): void {
   row.height = templateRow?.height || 22;
 
-  for (let colNumber = 1; colNumber <= EXCEL_COLUMNS.length; colNumber++) {
+  for (let colNumber = 1; colNumber <= maxColNumber; colNumber++) {
     const cell = row.getCell(colNumber);
     const templateCell = templateRow?.getCell(colNumber);
 
@@ -463,7 +600,7 @@ export function styleDataRow(
       cell.alignment = templateCell?.alignment
         ? { ...templateCell.alignment }
         : { vertical: "middle", horizontal: "center" };
-    } else if (colNumber === 18) {
+    } else if (colNumber === issueDateColNumber) {
       const tplFmt =
         typeof templateCell?.numFmt === "string" ? templateCell.numFmt : "";
       cell.numFmt = isDateExcelNumFmt(tplFmt) ? tplFmt : DOCUMENT_DATE_NUM_FMT;
@@ -523,7 +660,7 @@ export function ensureExcelColumnWidths(sheet: ExcelJS.Worksheet): void {
 }
 
 export function buildExcelWorkbook(
-  documents: DocumentMetadata[],
+  documents: ExcelDocumentInput[],
   filenameOptions?: FilenameRenderOptions
 ): ExcelJS.Workbook {
   const workbook = new ExcelJS.Workbook();
@@ -570,7 +707,7 @@ export function buildExcelWorkbook(
   });
 
   ensureExcelColumnWidths(sheet);
-  const colDocDate = sheet.getColumn(18);
+  const colDocDate = sheet.getColumn(DOCUMENT_DATE_COLUMN_NUMBER);
   if (!colDocDate.width || colDocDate.width < DOCUMENT_DATE_COLUMN_WIDTH) {
     colDocDate.width = DOCUMENT_DATE_COLUMN_WIDTH;
   }

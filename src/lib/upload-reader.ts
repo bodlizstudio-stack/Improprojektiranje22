@@ -81,15 +81,21 @@ export async function readFileBytesReliably(file: File): Promise<Uint8Array> {
   return new Uint8Array(0);
 }
 
+export interface ExpandedZipResult {
+  files: Array<{ name: string; bytes: Uint8Array }>;
+  emptyFileNames: string[];
+}
+
 /**
- * Samodejno razpakira `.zip` arhiv in vrne vse veljavne (neprazne) datoteke,
- * pri čemer preskoči mape ter skrite sistemske datoteke (`__MACOSX`, `._*`).
+ * Samodejno razpakira `.zip` arhiv in vrne vse veljavne (neprazne) datoteke
+ * ter poimenski seznam morebitnih praznih (0 B) datotek v arhivu.
  */
-export async function expandZipArchiveBytes(
+export async function expandZipArchiveDetailed(
   zipBytes: Uint8Array
-): Promise<Array<{ name: string; bytes: Uint8Array }>> {
+): Promise<ExpandedZipResult> {
   const zip = await inspectZipArchiveLimits(zipBytes);
-  const extracted: Array<{ name: string; bytes: Uint8Array }> = [];
+  const files: Array<{ name: string; bytes: Uint8Array }> = [];
+  const emptyFileNames: string[] = [];
   let totalExtractedBytes = 0;
 
   for (const entry of Object.values(zip.files)) {
@@ -107,7 +113,10 @@ export async function expandZipArchiveBytes(
     }
 
     const bytes = await readZipEntryBytesSafe(entry);
-    if (bytes.byteLength === 0) continue;
+    if (bytes.byteLength === 0) {
+      emptyFileNames.push(baseName);
+      continue;
+    }
 
     totalExtractedBytes += bytes.byteLength;
     if (totalExtractedBytes > MAX_ZIP_TOTAL_UNCOMPRESSED_BYTES) {
@@ -118,10 +127,72 @@ export async function expandZipArchiveBytes(
       );
     }
 
-    extracted.push({ name: baseName, bytes });
+    files.push({ name: baseName, bytes });
   }
 
-  return extracted;
+  return { files, emptyFileNames };
+}
+
+/**
+ * Samodejno razpakira `.zip` arhiv in vrne vse veljavne (neprazne) datoteke,
+ * pri čemer preskoči mape ter skrite sistemske datoteke (`__MACOSX`, `._*`).
+ */
+export async function expandZipArchiveBytes(
+  zipBytes: Uint8Array
+): Promise<Array<{ name: string; bytes: Uint8Array }>> {
+  const result = await expandZipArchiveDetailed(zipBytes);
+  return result.files;
+}
+
+/**
+ * V zanki prebere VSE bloke vnosov iz `FileSystemDirectoryReader.readEntries()`,
+ * dokler `readEntries()` ne vrne praznega seznama `[]` (brskalniki pogosto
+ * vrnejo največ 100 vnosov na klic).
+ */
+export async function readAllDirectoryEntries(
+  reader: WebkitFileSystemDirectoryReader
+): Promise<WebkitFileSystemEntry[]> {
+  const allEntries: WebkitFileSystemEntry[] = [];
+  const readBatch = () =>
+    new Promise<WebkitFileSystemEntry[]>((resolve) => {
+      try {
+        reader.readEntries(
+          (entries) => resolve(Array.isArray(entries) ? entries : []),
+          () => resolve([])
+        );
+      } catch {
+        resolve([]);
+      }
+    });
+
+  while (true) {
+    const batch = await readBatch();
+    if (batch.length === 0) break;
+    allEntries.push(...batch);
+  }
+
+  return allEntries;
+}
+
+async function mapWithConcurrency<T, R>(
+  items: ReadonlyArray<T>,
+  concurrency: number,
+  mapper: (item: T, index: number) => Promise<R>
+): Promise<R[]> {
+  const results = new Array<R>(items.length);
+  let nextIndex = 0;
+  const workerCount = Math.max(1, Math.min(concurrency, items.length));
+
+  const runWorker = async () => {
+    while (true) {
+      const idx = nextIndex++;
+      if (idx >= items.length) break;
+      results[idx] = await mapper(items[idx]!, idx);
+    }
+  };
+
+  await Promise.all(Array.from({ length: workerCount }, () => runWorker()));
+  return results;
 }
 
 async function readEntryFilesRecursively(
@@ -144,31 +215,18 @@ async function readEntryFilesRecursively(
   if (entry.isDirectory) {
     const dirEntry = entry as WebkitFileSystemDirectoryEntry;
     const reader = dirEntry.createReader();
+    const allChildEntries = await readAllDirectoryEntries(reader);
+    if (allChildEntries.length === 0) return [];
+
+    const nested = await mapWithConcurrency(
+      allChildEntries,
+      16,
+      (child) => readEntryFilesRecursively(child)
+    );
     const collected: File[] = [];
-
-    const readBatch = () =>
-      new Promise<WebkitFileSystemEntry[]>((resolve) => {
-        try {
-          reader.readEntries(
-            (entries) => resolve(entries),
-            () => resolve([])
-          );
-        } catch {
-          resolve([]);
-        }
-      });
-
-    while (true) {
-      const batch = await readBatch();
-      if (batch.length === 0) break;
-      const nested = await Promise.all(
-        batch.map((child) => readEntryFilesRecursively(child))
-      );
-      for (const files of nested) {
-        collected.push(...files);
-      }
+    for (const files of nested) {
+      collected.push(...files);
     }
-
     return collected;
   }
 
@@ -185,8 +243,14 @@ export async function extractDroppedFilesFromDataTransfer(
   const fallbackFiles = Array.from(dataTransfer.files ?? []);
   const rawItems = Array.from(dataTransfer.items ?? []);
 
-  const entries: WebkitFileSystemEntry[] = [];
+  const capturedEntries: Array<{
+    entry: WebkitFileSystemEntry | null;
+    fallbackFile: File | null;
+  }> = [];
+
   for (const item of rawItems) {
+    let entry: WebkitFileSystemEntry | null = null;
+    let fallbackFile: File | null = null;
     const getter = (
       item as DataTransferItem & {
         webkitGetAsEntry?: () => WebkitFileSystemEntry | null;
@@ -194,19 +258,34 @@ export async function extractDroppedFilesFromDataTransfer(
     ).webkitGetAsEntry;
     if (typeof getter === "function") {
       try {
-        const entry = getter.call(item);
-        if (entry) {
-          entries.push(entry);
-        }
+        entry = getter.call(item);
       } catch {
-        // Prezri posamezno nepodprto postavko
+        entry = null;
       }
+    }
+    if (typeof item.getAsFile === "function") {
+      try {
+        fallbackFile = item.getAsFile();
+      } catch {
+        fallbackFile = null;
+      }
+    }
+    if (entry || fallbackFile) {
+      capturedEntries.push({ entry, fallbackFile });
     }
   }
 
-  if (entries.length > 0) {
-    const nested = await Promise.all(
-      entries.map((entry) => readEntryFilesRecursively(entry))
+  if (capturedEntries.length > 0) {
+    const nested = await mapWithConcurrency(
+      capturedEntries,
+      16,
+      async (captured) => {
+        if (captured.entry) {
+          const fromEntry = await readEntryFilesRecursively(captured.entry);
+          if (fromEntry.length > 0) return fromEntry;
+        }
+        return captured.fallbackFile ? [captured.fallbackFile] : [];
+      }
     );
     const flattened = nested.flat();
     if (flattened.length > 0) {

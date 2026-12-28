@@ -274,7 +274,11 @@ export function normalizeRawExtractionToResult(
   }
 
   const warnings: string[] = [];
-  if (!textExtracted && provider !== "gemini") {
+  const fileNameLower = (context?.fileName ?? "").trim().toLowerCase();
+  const isNonPdfByExt =
+    fileNameLower.length > 0 &&
+    /\.(?:eml|txt|csv|docx|xlsx|dxf|dwg|jpg|jpeg|png|webp)$/i.test(fileNameLower);
+  if (!textExtracted && provider !== "gemini" && !isNonPdfByExt) {
     warnings.push(
       "PDF ne vsebuje izbrisljivega besedila (verjetno skeniran dokument). Prosimo, vnesite podatke ročno."
     );

@@ -1,15 +1,29 @@
 "use client";
 
-import { Clock, FileText, Loader2, Trash2 } from "lucide-react";
-import { useEffect, useState } from "react";
+import { CalendarClock, Clock, FileText, Loader2, Trash2 } from "lucide-react";
+import { useEffect, useRef, useState } from "react";
 import { ClearDeskModal } from "@/components/dashboard/clear-desk-modal";
 import {
   formatElapsedSeconds,
   useDocumentStore,
   type DocumentStatus,
 } from "@/context/document-store";
-import { formatCurrencyAmount } from "@/lib/schemas/document";
+import {
+  formatCurrencyAmount,
+  type VrstaDokumenta,
+} from "@/lib/schemas/document";
 import { extractSafeFileExtension } from "@/lib/security/pdf-validator";
+
+const DOC_TYPE_BADGE: Record<VrstaDokumenta, string> = {
+  P_RAČUN:
+    "bg-teal-50 text-teal-800 ring-1 ring-teal-200/70 dark:bg-teal-950/50 dark:text-teal-300 dark:ring-teal-800/50",
+  I_RAČUN:
+    "bg-emerald-50 text-emerald-800 ring-1 ring-emerald-200/70 dark:bg-emerald-950/50 dark:text-emerald-300 dark:ring-emerald-800/50",
+  DOPIS:
+    "bg-indigo-50 text-indigo-800 ring-1 ring-indigo-200/70 dark:bg-indigo-950/50 dark:text-indigo-300 dark:ring-indigo-800/50",
+  POŠTA:
+    "bg-slate-100 text-slate-700 ring-1 ring-slate-200/80 dark:bg-zinc-800 dark:text-zinc-300 dark:ring-zinc-700/70",
+};
 
 const STATUS_DOT: Record<
   DocumentStatus,
@@ -54,6 +68,15 @@ export function DocumentList() {
   } = useDocumentStore();
   const [clearModalOpen, setClearModalOpen] = useState(false);
   const [nowMs, setNowMs] = useState(() => Date.now());
+  const itemRefs = useRef<Map<string, HTMLDivElement>>(new Map());
+
+  useEffect(() => {
+    if (!selectedUid) return;
+    const node = itemRefs.current.get(selectedUid);
+    if (node) {
+      node.scrollIntoView({ block: "nearest", behavior: "smooth" });
+    }
+  }, [selectedUid]);
 
   const hasProcessing = documents.some((d) => d.status === "processing");
   useEffect(() => {
@@ -93,15 +116,12 @@ export function DocumentList() {
         )}
       </div>
 
-      <div className="flex-1 space-y-1 overflow-y-auto p-1.5">
+      <div className="quiet-scroll flex-1 space-y-1 overflow-y-auto p-1.5">
         {documents.length === 0 ? (
           <div className="flex h-full min-h-[200px] flex-col items-center justify-center px-4 text-center">
             <FileText className="mb-2 h-7 w-7 text-slate-300 dark:text-zinc-700" />
             <p className="text-xs font-medium text-slate-500 dark:text-zinc-400">
-              Ni naloženih dokumentov
-            </p>
-            <p className="mt-0.5 text-[11px] text-slate-400 dark:text-zinc-500">
-              Dodajte datoteke zgoraj (PDF, slike, Office, CAD).
+              Ni naloženih dokumentov — povlecite jih zgoraj
             </p>
           </div>
         ) : (
@@ -118,6 +138,10 @@ export function DocumentList() {
             return (
               <div
                 key={doc.uid}
+                ref={(el) => {
+                  if (el) itemRefs.current.set(doc.uid, el);
+                  else itemRefs.current.delete(doc.uid);
+                }}
                 role="button"
                 tabIndex={0}
                 onClick={() => selectDocument(doc.uid)}
@@ -127,12 +151,18 @@ export function DocumentList() {
                     selectDocument(doc.uid);
                   }
                 }}
-                className={`group relative cursor-pointer rounded-lg border px-2.5 py-2 transition-colors ${
+                className={`group relative cursor-pointer overflow-hidden rounded-lg border px-2.5 py-2 transition-all duration-200 ease-out ${
                   isSelected
-                    ? "border-[#0F766E]/60 bg-[#0F766E]/[0.04] dark:border-[#14B8A6]/60 dark:bg-[#14B8A6]/[0.07]"
-                    : "border-transparent hover:border-slate-200/80 hover:bg-slate-50/70 dark:hover:border-slate-800 dark:hover:bg-zinc-900/60"
+                    ? "border-[#0F766E]/45 bg-[#0F766E]/[0.055] pl-3 shadow-sm dark:border-[#14B8A6]/45 dark:bg-[#14B8A6]/[0.09]"
+                    : "border-transparent hover:border-slate-200/80 hover:bg-slate-50/80 dark:hover:border-slate-800 dark:hover:bg-zinc-900/60"
                 }`}
               >
+                {isSelected && (
+                  <span
+                    aria-hidden="true"
+                    className="absolute bottom-1.5 left-0 top-1.5 w-[3px] rounded-r-full bg-[#0F766E] dark:bg-[#14B8A6]"
+                  />
+                )}
                 <div className="flex items-center justify-between gap-2">
                   <div className="flex min-w-0 items-center gap-1.5">
                     <span
@@ -142,9 +172,21 @@ export function DocumentList() {
                     <span className="font-mono text-[11px] font-semibold text-[#0F172A] dark:text-[#FAFAFA]">
                       #{doc.metadata.id}
                     </span>
-                    <span className="rounded bg-slate-100 px-1.5 py-0.5 font-mono text-[10px] font-medium text-slate-600 dark:bg-zinc-800 dark:text-zinc-300">
+                    <span
+                      className={`rounded px-1.5 py-0.5 font-mono text-[10px] font-semibold ${
+                        DOC_TYPE_BADGE[doc.metadata.vrstaDokumenta]
+                      }`}
+                    >
                       {doc.metadata.vrstaDokumenta}
                     </span>
+                    {Boolean(doc.metadata.vkljuciVTerminskiPlan) && (
+                      <span
+                        title="Vključeno v terminski plan"
+                        className="inline-flex items-center justify-center rounded bg-[#0F766E]/10 p-0.5 text-[#0F766E] dark:bg-[#14B8A6]/15 dark:text-[#2DD4BF]"
+                      >
+                        <CalendarClock className="h-3 w-3" />
+                      </span>
+                    )}
                     {showExtBadge && (
                       <span className="rounded bg-slate-200/70 px-1 py-0.5 font-mono text-[9px] font-semibold uppercase text-slate-600 dark:bg-zinc-700/70 dark:text-zinc-300">
                         {ext.slice(1)}

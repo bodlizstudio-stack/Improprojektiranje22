@@ -250,61 +250,156 @@ function decodeRfc2047Header(raw: string): string {
   );
 }
 
-function stripBase64AndHtmlFromEmlBody(body: string): string {
-  const lines = body.split("\n");
-  const kept: string[] = [];
-  let skipBase64Block = false;
-  let insideHtml = false;
+function decodeQuotedPrintableUtf8(input: string): string {
+  const unfolded = input.replace(/=\r?\n/g, "");
+  const bytes: number[] = [];
+  for (let i = 0; i < unfolded.length; i++) {
+    if (
+      unfolded[i] === "=" &&
+      /^[0-9a-fA-F]{2}$/.test(unfolded.slice(i + 1, i + 3))
+    ) {
+      bytes.push(Number.parseInt(unfolded.slice(i + 1, i + 3), 16));
+      i += 2;
+    } else {
+      const code = unfolded.charCodeAt(i);
+      if (code < 0x80) {
+        bytes.push(code);
+      } else {
+        const encoded = Buffer.from(unfolded[i]!, "utf8");
+        for (const b of encoded) bytes.push(b);
+      }
+    }
+  }
+  return Buffer.from(bytes).toString("utf8");
+}
 
-  for (const line of lines) {
+function decodeBase64PartToText(payload: string): string {
+  const compact = payload.replace(/\s+/g, "");
+  if (!compact || !/^[A-Za-z0-9+/=]+$/.test(compact)) return "";
+  try {
+    return Buffer.from(compact, "base64").toString("utf8");
+  } catch {
+    return "";
+  }
+}
+
+function stripHtmlTagsToText(html: string): string {
+  return html
+    .replace(/<style[\s\S]*?<\/style>/gi, " ")
+    .replace(/<script[\s\S]*?<\/script>/gi, " ")
+    .replace(/<br\s*\/?>/gi, "\n")
+    .replace(/<\/(?:p|div|li|tr|h[1-6])>/gi, "\n")
+    .replace(/<[^>]+>/g, " ");
+}
+
+function extractEmlPartText(
+  partHeadersRaw: string,
+  partBodyRaw: string
+): { kind: "plain" | "html" | "skip"; text: string } {
+  const unfolded = partHeadersRaw.replace(/\n[ \t]+/g, " ");
+  let contentType = "";
+  let transferEncoding = "";
+  let disposition = "";
+
+  for (const line of unfolded.split("\n")) {
     const trimmed = line.trim();
-
-    // Nova MIME meja ponastavi stanje
-    if (trimmed.startsWith("--") && trimmed.length >= 6) {
-      skipBase64Block = false;
-      insideHtml = false;
-      continue;
-    }
-
-    if (/^content-transfer-encoding:\s*base64/i.test(trimmed)) {
-      skipBase64Block = true;
-      continue;
-    }
-
-    if (/^content-type:\s*text\/html/i.test(trimmed)) {
-      insideHtml = true;
-      continue;
-    }
-
-    if (
-      /^(content-type|content-disposition|content-id|mime-version|x-)/i.test(
-        trimmed
-      )
-    ) {
-      continue;
-    }
-
-    if (skipBase64Block) {
-      continue;
-    }
-
-    // Preskoči dolge surove base64 vrstice brez presledkov
-    if (
-      trimmed.length >= 60 &&
-      /^[A-Za-z0-9+/=]+$/.test(trimmed) &&
-      !trimmed.includes(" ")
-    ) {
-      continue;
-    }
-
-    kept.push(insideHtml ? line.replace(/<[^>]+>/g, " ") : line);
+    const ctMatch = /^content-type:\s*(.+)$/i.exec(trimmed);
+    if (ctMatch?.[1]) contentType = ctMatch[1].toLowerCase();
+    const cteMatch = /^content-transfer-encoding:\s*(.+)$/i.exec(trimmed);
+    if (cteMatch?.[1]) transferEncoding = cteMatch[1].toLowerCase();
+    const cdMatch = /^content-disposition:\s*(.+)$/i.exec(trimmed);
+    if (cdMatch?.[1]) disposition = cdMatch[1].toLowerCase();
   }
 
-  return decodeXmlEntities(kept.join("\n"));
+  if (disposition.includes("attachment")) {
+    return { kind: "skip", text: "" };
+  }
+  if (contentType && !contentType.includes("text/plain") && !contentType.includes("text/html")) {
+    return { kind: "skip", text: "" };
+  }
+
+  const isHtml = contentType.includes("text/html");
+  let decoded = partBodyRaw;
+  if (transferEncoding.includes("base64")) {
+    decoded = decodeBase64PartToText(partBodyRaw);
+  } else if (transferEncoding.includes("quoted-printable")) {
+    decoded = decodeQuotedPrintableUtf8(partBodyRaw);
+  } else {
+    // Za enostavna sporočila brez MIME glave izpusti surove dolge base64 vrstice
+    decoded = partBodyRaw
+      .split("\n")
+      .filter((line) => {
+        const t = line.trim();
+        return !(
+          t.length >= 60 &&
+          /^[A-Za-z0-9+/=]+$/.test(t) &&
+          !t.includes(" ")
+        );
+      })
+      .join("\n");
+  }
+
+  const text = decodeXmlEntities(
+    isHtml ? stripHtmlTagsToText(decoded) : decoded
+  ).trim();
+  if (!text) return { kind: "skip", text: "" };
+  return { kind: isHtml ? "html" : "plain", text };
+}
+
+function collectEmlBodyParts(
+  headersRaw: string,
+  bodyRaw: string,
+  depth = 0
+): string[] {
+  if (depth > 4) return [];
+  const unfolded = headersRaw.replace(/\n[ \t]+/g, " ");
+  const boundaryMatch = /boundary\s*=\s*(?:"([^"]+)"|([^\s;]+))/i.exec(unfolded);
+  const boundary = boundaryMatch?.[1] || boundaryMatch?.[2] || "";
+
+  if (!boundary) {
+    const part = extractEmlPartText(headersRaw, bodyRaw);
+    return part.kind === "skip" ? [] : [part.text];
+  }
+
+  const marker = `--${boundary}`;
+  const chunks = bodyRaw.split(marker);
+  const plainParts: string[] = [];
+  const htmlParts: string[] = [];
+
+  for (let i = 1; i < chunks.length; i++) {
+    let chunk = chunks[i]!;
+    if (chunk.startsWith("--")) break;
+    chunk = chunk.replace(/^\n/, "");
+    const sepIdx = chunk.indexOf("\n\n");
+    if (sepIdx < 0) continue;
+
+    const subHeaders = chunk.slice(0, sepIdx);
+    const subBody = chunk.slice(sepIdx + 2);
+    const subUnfolded = subHeaders.replace(/\n[ \t]+/g, " ");
+
+    if (/^content-type:\s*multipart\//im.test(subUnfolded)) {
+      plainParts.push(...collectEmlBodyParts(subHeaders, subBody, depth + 1));
+      continue;
+    }
+
+    const parsed = extractEmlPartText(subHeaders, subBody);
+    if (parsed.kind === "plain") {
+      plainParts.push(parsed.text);
+    } else if (parsed.kind === "html") {
+      htmlParts.push(parsed.text);
+    }
+  }
+
+  if (plainParts.length > 0) return plainParts;
+  return htmlParts;
 }
 
 function extractEmlText(buffer: Buffer): TextExtractionOutput {
-  const raw = buffer.toString("utf8").replace(/\uFEFF/g, "").replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+  const raw = buffer
+    .toString("utf8")
+    .replace(/\uFEFF/g, "")
+    .replace(/\r\n/g, "\n")
+    .replace(/\r/g, "\n");
   const separatorIdx = raw.indexOf("\n\n");
   const headerBlock = separatorIdx >= 0 ? raw.slice(0, separatorIdx) : raw;
   const bodyBlock = separatorIdx >= 0 ? raw.slice(separatorIdx + 2) : "";
@@ -319,12 +414,12 @@ function extractEmlText(buffer: Buffer): TextExtractionOutput {
     }
   }
 
-  const cleanedBody = stripBase64AndHtmlFromEmlBody(bodyBlock);
-  const combined = [...interestingHeaders, "", cleanedBody].join("\n");
+  const bodyParts = collectEmlBodyParts(headerBlock, bodyBlock);
+  const combined = [...interestingHeaders, "", bodyParts.join("\n\n")].join("\n");
   return finalizeOutput(
     combined,
     "E-poštno sporočilo (.eml) ne vsebuje berljivega besedila.",
-    10
+    1
   );
 }
 

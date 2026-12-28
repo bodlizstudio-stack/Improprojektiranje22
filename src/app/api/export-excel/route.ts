@@ -1,15 +1,15 @@
 import ExcelJS from "exceljs";
 import { NextRequest, NextResponse } from "next/server";
 import {
-  buildDocumentRowValues,
   buildExcelWorkbook,
   detectHeaderRowInSheet,
   ensureExcelColumnWidths,
   ensureIssueDateColumnInSheet,
   excelColumnNumberToLetter,
   findLastDataRowNumber,
+  findLastHeaderColumnNumber,
   styleDataRow,
-  writeIssueDateToCell,
+  writeDocumentRowToSheet,
 } from "@/lib/excel-export";
 import {
   ExportExcelRequestSchema,
@@ -191,16 +191,25 @@ export async function POST(request: NextRequest) {
 
     parsedDocs.data.documents.forEach((doc, index) => {
       const targetRow = sheet.getRow(lastRowNumber + 1 + index);
-      const values = buildDocumentRowValues(doc, filenameOptions);
-      // Zapiši standardne stolpce A..Q (1..17)
-      for (let colIdx = 0; colIdx < 17; colIdx++) {
-        targetRow.getCell(colIdx + 1).value = values[colIdx];
-      }
-      styleDataRow(targetRow, index % 2 === 1, false, templateRow, doc.valuta);
-      // Zapiši DATUM DOKUMENTA (pravi Excel Date) v obstoječi ali novo dodani stolpec
-      writeIssueDateToCell(
-        targetRow.getCell(issueDateColNumber),
-        doc.datumDokumenta,
+      const headerCount = hasHeaderRow
+        ? findLastHeaderColumnNumber(sheet.getRow(1))
+        : 18;
+      styleDataRow(
+        targetRow,
+        index % 2 === 1,
+        false,
+        templateRow,
+        doc.valuta,
+        issueDateColNumber,
+        Math.max(headerCount, maxColNumber)
+      );
+      writeDocumentRowToSheet(
+        sheet,
+        targetRow,
+        doc,
+        filenameOptions,
+        hasHeaderRow,
+        issueDateColNumber,
         issueDateTemplateCell
       );
       targetRow.commit();

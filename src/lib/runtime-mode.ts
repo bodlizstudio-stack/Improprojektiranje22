@@ -7,7 +7,7 @@ export interface RuntimeModeInfo {
   maxUploadMb: number;
 }
 
-export const BROWSER_MAX_UPLOAD_MB = 4;
+export const BROWSER_MAX_UPLOAD_MB = 50;
 export const LOCAL_MAX_UPLOAD_MB = 50;
 
 export type RuntimeEnv = Record<string, string | undefined>;

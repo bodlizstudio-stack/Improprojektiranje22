@@ -119,11 +119,17 @@ export function clearBrowserLedger(): void {
   }
 }
 
+let cachedDbPromise: Promise<IDBDatabase | null> | null = null;
+let writeQueuePromise: Promise<void> = Promise.resolve();
+
 function openBrowserFilesDb(): Promise<IDBDatabase | null> {
   if (typeof window === "undefined" || !("indexedDB" in window)) {
     return Promise.resolve(null);
   }
-  return new Promise((resolve) => {
+  if (cachedDbPromise) {
+    return cachedDbPromise;
+  }
+  cachedDbPromise = new Promise((resolve) => {
     try {
       const request = window.indexedDB.open(BROWSER_FILES_DB_NAME, 1);
       request.onupgradeneeded = () => {
@@ -132,13 +138,62 @@ function openBrowserFilesDb(): Promise<IDBDatabase | null> {
           db.createObjectStore(BROWSER_FILES_STORE_NAME, { keyPath: "uid" });
         }
       };
-      request.onsuccess = () => resolve(request.result);
-      request.onerror = () => resolve(null);
-      request.onblocked = () => resolve(null);
+      request.onsuccess = () => {
+        const db = request.result;
+        db.onversionchange = () => {
+          db.close();
+          cachedDbPromise = null;
+        };
+        db.onclose = () => {
+          cachedDbPromise = null;
+        };
+        resolve(db);
+      };
+      request.onerror = () => {
+        cachedDbPromise = null;
+        resolve(null);
+      };
+      request.onblocked = () => {
+        cachedDbPromise = null;
+        resolve(null);
+      };
     } catch {
+      cachedDbPromise = null;
       resolve(null);
     }
   });
+  return cachedDbPromise;
+}
+
+function enqueueDbWrite(task: () => Promise<void>): Promise<void> {
+  const next = writeQueuePromise.then(task, task);
+  writeQueuePromise = next.catch(() => {});
+  return next;
+}
+
+async function putChunkInIndexedDb(entries: StoredBrowserFile[]): Promise<void> {
+  if (entries.length === 0) return;
+  const db = await openBrowserFilesDb();
+  if (!db) return;
+  try {
+    await new Promise<void>((resolve) => {
+      const tx = db.transaction(BROWSER_FILES_STORE_NAME, "readwrite");
+      const store = tx.objectStore(BROWSER_FILES_STORE_NAME);
+      for (const entry of entries) {
+        store.put({
+          uid: entry.uid,
+          fileName: entry.fileName,
+          mimeType: entry.mimeType,
+          bytes: entry.bytes.slice(),
+        } satisfies StoredBrowserFile);
+      }
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => resolve();
+      tx.onabort = () => resolve();
+    });
+  } catch {
+    cachedDbPromise = null;
+  }
 }
 
 export async function saveBrowserFileBytes(
@@ -147,26 +202,24 @@ export async function saveBrowserFileBytes(
   mimeType: string,
   bytes: Uint8Array
 ): Promise<void> {
-  const db = await openBrowserFilesDb();
-  if (!db) return;
-  try {
-    await new Promise<void>((resolve) => {
-      const tx = db.transaction(BROWSER_FILES_STORE_NAME, "readwrite");
-      const store = tx.objectStore(BROWSER_FILES_STORE_NAME);
-      store.put({
-        uid,
-        fileName,
-        mimeType,
-        bytes: bytes.slice(),
-      } satisfies StoredBrowserFile);
-      tx.oncomplete = () => resolve();
-      tx.onerror = () => resolve();
-      tx.onabort = () => resolve();
-    });
-  } catch {
-    // Prezri napako IndexedDB
-  } finally {
-    db.close();
+  await enqueueDbWrite(() =>
+    putChunkInIndexedDb([{ uid, fileName, mimeType, bytes }])
+  );
+}
+
+/**
+ * Zaporedno shrani več datotek v IndexedDB v manjših transakcijah,
+ * da se transakcije pri velikih bulk paketih ne sesujejo.
+ */
+export async function saveBrowserFilesBatch(
+  entries: StoredBrowserFile[],
+  chunkSize = 5
+): Promise<void> {
+  if (entries.length === 0) return;
+  const safeChunkSize = Math.max(1, Math.floor(chunkSize));
+  for (let i = 0; i < entries.length; i += safeChunkSize) {
+    const chunk = entries.slice(i, i + safeChunkSize);
+    await enqueueDbWrite(() => putChunkInIndexedDb(chunk));
   }
 }
 
@@ -200,44 +253,43 @@ export async function getBrowserFileBytes(
       tx.onabort = () => resolve(null);
     });
   } catch {
+    cachedDbPromise = null;
     return null;
-  } finally {
-    db.close();
   }
 }
 
 export async function deleteBrowserFileBytes(uid: string): Promise<void> {
-  const db = await openBrowserFilesDb();
-  if (!db) return;
-  try {
-    await new Promise<void>((resolve) => {
-      const tx = db.transaction(BROWSER_FILES_STORE_NAME, "readwrite");
-      tx.objectStore(BROWSER_FILES_STORE_NAME).delete(uid);
-      tx.oncomplete = () => resolve();
-      tx.onerror = () => resolve();
-      tx.onabort = () => resolve();
-    });
-  } catch {
-    // Prezri napako IndexedDB
-  } finally {
-    db.close();
-  }
+  await enqueueDbWrite(async () => {
+    const db = await openBrowserFilesDb();
+    if (!db) return;
+    try {
+      await new Promise<void>((resolve) => {
+        const tx = db.transaction(BROWSER_FILES_STORE_NAME, "readwrite");
+        tx.objectStore(BROWSER_FILES_STORE_NAME).delete(uid);
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => resolve();
+        tx.onabort = () => resolve();
+      });
+    } catch {
+      cachedDbPromise = null;
+    }
+  });
 }
 
 export async function clearAllBrowserFileBytes(): Promise<void> {
-  const db = await openBrowserFilesDb();
-  if (!db) return;
-  try {
-    await new Promise<void>((resolve) => {
-      const tx = db.transaction(BROWSER_FILES_STORE_NAME, "readwrite");
-      tx.objectStore(BROWSER_FILES_STORE_NAME).clear();
-      tx.oncomplete = () => resolve();
-      tx.onerror = () => resolve();
-      tx.onabort = () => resolve();
-    });
-  } catch {
-    // Prezri napako IndexedDB
-  } finally {
-    db.close();
-  }
+  await enqueueDbWrite(async () => {
+    const db = await openBrowserFilesDb();
+    if (!db) return;
+    try {
+      await new Promise<void>((resolve) => {
+        const tx = db.transaction(BROWSER_FILES_STORE_NAME, "readwrite");
+        tx.objectStore(BROWSER_FILES_STORE_NAME).clear();
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => resolve();
+        tx.onabort = () => resolve();
+      });
+    } catch {
+      cachedDbPromise = null;
+    }
+  });
 }

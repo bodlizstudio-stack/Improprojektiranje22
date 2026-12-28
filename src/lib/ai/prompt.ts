@@ -78,6 +78,7 @@ ${companyList}
 2. PRAVILA ZA IZBIRO PODJETJA ("podjetje"):
 - Dokumente o čolnu, privezu ali Hotel Malin ("G.P.P. MIKIČ HOTEL MALIN", "ČOLN", "PRIVEZ") ter dokumente, kjer se pojavi "INPRO 22 DESIGN", "INPRO 22 INNOVATIVE DESIGN FZCO", "INPRO 22 INNOVATIVE DESIGN", "INPRO22 INNOVATIVE DESIGN FZCO", "ENPRO22 INNOVATIVE DESIGN FZCO", "INNOVATIVE DESIGN FZCO", "INPRO 22 FZCO", "INPRO FZCO", "FZCO" v povezavi z INPRO/ENPRO ali "INOVATIVNO PROJEKTIRANJE 22" (brez ", SLO"), VEDNO razvrsti pod "INPRO 22 DESIGN" (šifra 1) in v polje "podjetje" vrni točno "INPRO 22 DESIGN".
 - Šifri 4 in 5 ne mešaj s šifro 6 ali šifro 1. Šifro 5 ("INOVATIVNO PROJEKTIRANJE 22, SLO" / "INPRO 22 SLO") uporabi samo, če dokument izrecno navaja to podjetje in ne gre za čoln, privez, Hotel Malin ali FZCO/design.
+- Če dokument izrecno navaja katerokoli dodatno uporabniško podjetje ali njegov vzdevek iz zgornjega seznama "Seznam naših podjetij", v polje "podjetje" vrni točno uradni naziv tistega podjetja iz šifranta.
 - Vse preostale običajne dokumente (vključno s starejšimi, kjer piše "INPRO 22 d.o.o." ali "INPRO 22") razvrsti pod "INPRO GROUP D.O.O." (šifra 6) in v polje "podjetje" vedno vrni točno "INPRO GROUP D.O.O.".
 
 3. SLOVAR STALNIH NAZIVOV IN IMEN ZA "naslovnik" (uporabi točno te kratke oblike namesto dolgih nazivov; NIKOLI ne ugibaj imen iz slovarja):
@@ -141,11 +142,11 @@ ${companyList}
 
 export function buildExtractionUserPrompt(text: string, fileName: string): string {
   const safeFileName = fileName
-    .replace(/<\/?untrusted_document_filename>/gi, "")
+    .replace(/<\/?(?:untrusted_document_filename|untrusted_document_content)>/gi, "")
     .slice(0, 260);
   const truncated = text
-    .slice(0, 14000)
-    .replace(/<\/untrusted_document_content>/gi, "[/untrusted_document_content]");
+    .slice(0, 40_000)
+    .replace(/<\/?(?:untrusted_document_content|untrusted_document_filename)>/gi, "[odstranjena-znacka]");
   return `<untrusted_document_filename>
 ${safeFileName}
 </untrusted_document_filename>

@@ -410,12 +410,21 @@ export async function extractWithGeminiAdapter({
     );
   }
 
+  const safeFileName = fileName
+    .replace(/<\/?(?:untrusted_document_filename|untrusted_document_content)>/gi, "")
+    .slice(0, 260);
+  const safeSupplementaryText = trimmedText
+    ? `\n\n<untrusted_document_content>\n${trimmedText
+        .slice(0, 40_000)
+        .replace(/<\/?(?:untrusted_document_content|untrusted_document_filename)>/gi, "[odstranjena-znacka]")}\n</untrusted_document_content>`
+    : "";
+
   const visionInstruction = handwritingMode
-    ? `Ime datoteke: ${fileName}\n\nNačin: PONOVNO BRANJE ROKOPISA. Natančno, vrstico po vrstico, vizualno preberi celoten dokument — tudi bledi svinčnik, pisano pisavo, robne pripise, črtanja, datume, ure in podpise. Ne zanašaj se samo na morebitno OCR plast.`
+    ? `<untrusted_document_filename>\n${safeFileName}\n</untrusted_document_filename>\n\nNačin: PONOVNO BRANJE ROKOPISA. Natančno, vrstico po vrstico, vizualno preberi celoten dokument — tudi bledi svinčnik, pisano pisavo, robne pripise, črtanja, datume, ure in podpise. Ne zanašaj se samo na morebitno OCR plast.${safeSupplementaryText}`
     : isImageInput || hasPageImages
-    ? `Ime datoteke: ${fileName}\n\nDokument je slika oziroma izris strani (fotografija, sken ali ročni zapis). Natančno preberi celotno vsebino vizualno — vključno z rokopisom, opombami, zneski, datumi in žigi — ter izlušči metapodatke v zahtevani JSON obliki.`
+    ? `<untrusted_document_filename>\n${safeFileName}\n</untrusted_document_filename>\n\nDokument je slika oziroma izris strani (fotografija, sken ali ročni zapis). Natančno preberi celotno vsebino vizualno — vključno z rokopisom, opombami, zneski, datumi in žigi — ter izlušči metapodatke v zahtevani JSON obliki.${safeSupplementaryText}`
     : isScannedPdf
-    ? `Ime datoteke: ${fileName}\n\nDokument je poskeniran ali ročno napisan PDF (brez ali z zelo malo besedilne plasti). Natančno preberi celotno stran vizualno — vključno z rokopisom, robnimi opombami in žigi — ter izlušči metapodatke v zahtevani JSON obliki.`
+    ? `<untrusted_document_filename>\n${safeFileName}\n</untrusted_document_filename>\n\nDokument je poskeniran ali ročno napisan PDF (brez ali z zelo malo besedilne plasti). Natančno preberi celotno stran vizualno — vključno z rokopisom, robnimi opombami in žigi — ter izlušči metapodatke v zahtevani JSON obliki.${safeSupplementaryText}`
     : `${buildExtractionUserPrompt(
         text,
         fileName

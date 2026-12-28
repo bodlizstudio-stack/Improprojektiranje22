@@ -1,7 +1,8 @@
 "use client";
 
-import { AlertTriangle, Calculator, Check, Loader2, Pencil, X } from "lucide-react";
+import { AlertTriangle, Calculator, CalendarClock, Check, Loader2, Pencil, X } from "lucide-react";
 import { useEffect, useState } from "react";
+import { DocumentFilenameField } from "@/components/document-filename-field";
 import {
   useDocumentStore,
   type WorkspaceDocument,
@@ -13,7 +14,6 @@ import {
   findSuspiciousYearInDescription,
   formatSuspiciousYearWarning,
   GENERIC_HANDWRITING_DESCRIPTION_WARNING,
-  generateDocumentFilename,
   getActiveFilenameOptions,
   getCurrencySymbol,
   isGenericHandwritingDescription,
@@ -83,7 +83,6 @@ export function EditDocumentModal({
     draft.vrstaStoritve
   );
   const activeFilenameOptions = getActiveFilenameOptions(filenameRule);
-  const liveFilename = generateDocumentFilename(draft, activeFilenameOptions);
 
   const patchDraft = (patch: Partial<DocumentMetadata>) => {
     setDraft((prev) => {
@@ -563,14 +562,32 @@ export function EditDocumentModal({
             </label>
           </div>
 
-          <div>
-            <span className="text-[10px] font-semibold uppercase tracking-wider text-slate-400 dark:text-zinc-500">
-              Predogled imena datoteke
-            </span>
-            <p className="mt-1 break-all rounded-md border border-slate-200/80 bg-[#F8FAFC] px-2.5 py-1.5 font-mono text-[11px] leading-snug text-[#0F172A] dark:border-slate-800 dark:bg-[#09090B] dark:text-zinc-200">
-              {liveFilename}
-            </p>
-          </div>
+          <label
+            className={`flex cursor-pointer items-center gap-2 rounded-md border px-2.5 py-1.5 text-xs transition-colors ${
+              draft.vkljuciVTerminskiPlan
+                ? "border-[#0F766E]/45 bg-[#0F766E]/[0.06] font-medium text-[#0F766E] dark:border-[#14B8A6]/45 dark:bg-[#14B8A6]/10 dark:text-[#2DD4BF]"
+                : "border-slate-200/80 bg-[#F8FAFC] text-slate-700 dark:border-slate-800 dark:bg-[#09090B] dark:text-zinc-300"
+            }`}
+          >
+            <input
+              type="checkbox"
+              checked={Boolean(draft.vkljuciVTerminskiPlan)}
+              onChange={(e) =>
+                patchDraft({ vkljuciVTerminskiPlan: e.target.checked })
+              }
+              className="h-3.5 w-3.5 rounded border-slate-300 text-[#0F766E] focus:ring-[#0F766E]"
+            />
+            <CalendarClock className="h-3.5 w-3.5 shrink-0 opacity-85" />
+            <span>Dodaj v terminski plan</span>
+          </label>
+
+          <DocumentFilenameField
+            meta={draft}
+            filenameOptions={activeFilenameOptions}
+            onChange={(nextCustomName) =>
+              patchDraft({ imeDatotekePoMeri: nextCustomName })
+            }
+          />
 
           {error && (
             <p

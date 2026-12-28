@@ -167,6 +167,14 @@ export async function PATCH(
     placano: patchObj.placano ?? existing.placano,
     zalozenaSredstva:
       patchObj.zalozenaSredstva ?? existing.zalozenaSredstva,
+    vkljuciVTerminskiPlan:
+      typeof patchObj.vkljuciVTerminskiPlan === "boolean"
+        ? patchObj.vkljuciVTerminskiPlan
+        : Boolean(existing.vkljuciVTerminskiPlan),
+    imeDatotekePoMeri:
+      typeof patchObj.imeDatotekePoMeri === "string"
+        ? patchObj.imeDatotekePoMeri
+        : existing.imeDatotekePoMeri ?? "",
     fileExtension:
       patchObj.fileExtension ??
       existing.fileExtension ??
@@ -252,6 +260,8 @@ export async function PATCH(
     valuta: validMeta.valuta,
     placano: validMeta.placano,
     zalozenaSredstva: validMeta.zalozenaSredstva,
+    vkljuciVTerminskiPlan: Boolean(validMeta.vkljuciVTerminskiPlan),
+    imeDatotekePoMeri: validMeta.imeDatotekePoMeri ?? "",
     fileExtension: validMeta.fileExtension || current.fileExtension,
     generatedFileName: newGeneratedFileName,
     localArchiveRelPath: moveResult.relativePath,

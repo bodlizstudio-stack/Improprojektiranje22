@@ -3,6 +3,7 @@
 import {
   AlertTriangle,
   Calculator,
+  CalendarClock,
   Check,
   CheckCircle2,
   Download,
@@ -15,11 +16,13 @@ import {
   X,
 } from "lucide-react";
 import { useEffect, useState } from "react";
+import { DocumentFilenameField } from "@/components/document-filename-field";
 import { FilenameRuleModal } from "@/components/filename-rule-modal";
 import {
   formatElapsedSeconds,
   useDocumentStore,
 } from "@/context/document-store";
+import { useToast } from "@/context/toast-store";
 import { HANDWRITING_PRECISION_MODEL } from "@/lib/ai/types";
 import {
   checkInvoiceMath,
@@ -61,6 +64,7 @@ function parseNumberInput(value: string): number | null {
 }
 
 export function MetadataEditor() {
+  const { showToast } = useToast();
   const {
     selectedDocument,
     companies,
@@ -114,7 +118,7 @@ export function MetadataEditor() {
 
   if (!selectedDocument) {
     return (
-      <div className="flex h-full min-h-[480px] flex-col items-center justify-center rounded-xl border border-slate-200/80 bg-white p-6 text-center dark:border-slate-800 dark:bg-[#111113]">
+      <div className="flex h-full min-h-[360px] flex-col items-center justify-center rounded-xl border border-slate-200/80 bg-white p-6 text-center dark:border-slate-800 dark:bg-[#111113] lg:min-h-0">
         <FileCheck2 className="mb-3 h-9 w-9 text-slate-300 dark:text-zinc-700" />
         <p className="text-sm font-medium text-slate-600 dark:text-zinc-300">
           Urejevalnik metapodatkov
@@ -154,7 +158,13 @@ export function MetadataEditor() {
   const isFieldUncertain = (field: keyof DocumentMetadata): boolean => {
     if (field === "id") return meta.id < 1;
     if (field === "datumA") return !dateValid;
-    if (field === "fileExtension") return false;
+    if (
+      field === "fileExtension" ||
+      field === "imeDatotekePoMeri" ||
+      field === "vkljuciVTerminskiPlan"
+    ) {
+      return false;
+    }
     if (field === "datumPrejema" && !dateValid) return true;
     if (field === "datumDokumenta" && !documentDateValid) return true;
     if (field === "naslovnik" && naslovnikIsOwnCompany) return true;
@@ -277,6 +287,11 @@ export function MetadataEditor() {
       setIsEditingConfirmed(false);
       setConfirmedDraft(null);
       setSaveSuccessMessage(`Spremembe za dokument #${savedId} so shranjene.`);
+      showToast({
+        title: "Spremembe shranjene",
+        description: `Dokument #${savedId} je posodobljen.`,
+        tone: "success",
+      });
     } finally {
       setSavingConfirmed(false);
     }
@@ -286,11 +301,23 @@ export function MetadataEditor() {
     setSubmitError(null);
     const res = confirmDocument(selectedDocument.uid);
     if (!res.ok) {
-      setSubmitError(res.error ?? "Preverite vnesene podatke.");
+      const msg = res.error ?? "Preverite vnesene podatke.";
+      setSubmitError(msg);
+      showToast({
+        title: "Potrditev ni mogoča",
+        description: msg,
+        tone: "warning",
+      });
       return;
     }
     setConfirmFlash(true);
     setTimeout(() => setConfirmFlash(false), 1800);
+    showToast({
+      title: `Dokument #${selectedDocument.metadata.id} potrjen`,
+      description: selectedDocument.metadata.naslovnik || selectedDocument.originalFileName,
+      tone: "success",
+      durationMs: 2600,
+    });
   };
 
   const handleDownloadRenamedPdf = async () => {
@@ -494,7 +521,7 @@ export function MetadataEditor() {
         </div>
       </div>
 
-      <div className="flex-1 space-y-2.5 overflow-y-auto px-3.5 py-3">
+      <div className="quiet-scroll flex-1 space-y-2.5 overflow-y-auto px-3.5 py-3">
         {selectedDocument.status === "error" && (
           <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-red-200/90 bg-red-50/80 px-3 py-2 text-[11px] font-medium text-red-800 dark:border-red-900/60 dark:bg-red-950/40 dark:text-red-200">
             <div className="flex min-w-0 flex-1 items-start gap-2">
@@ -1019,26 +1046,42 @@ export function MetadataEditor() {
             <span>Založena sredstva</span>
           </label>
         </div>
+
+        <label
+          className={`flex items-center gap-2 rounded-md border px-2.5 py-1.5 text-xs transition-colors ${
+            meta.vkljuciVTerminskiPlan
+              ? "border-[#0F766E]/45 bg-[#0F766E]/[0.06] font-medium text-[#0F766E] dark:border-[#14B8A6]/45 dark:bg-[#14B8A6]/10 dark:text-[#2DD4BF]"
+              : "border-slate-200/80 bg-[#F8FAFC] text-slate-700 dark:border-slate-800 dark:bg-[#09090B] dark:text-zinc-300"
+          } ${isConfirmedLocked ? "cursor-not-allowed opacity-70" : "cursor-pointer"}`}
+        >
+          <input
+            type="checkbox"
+            disabled={isConfirmedLocked}
+            checked={Boolean(meta.vkljuciVTerminskiPlan)}
+            onChange={(e) =>
+              applyFieldPatch({
+                vkljuciVTerminskiPlan: e.target.checked,
+              })
+            }
+            className="h-3.5 w-3.5 rounded border-slate-300 text-[#0F766E] focus:ring-[#0F766E] disabled:cursor-not-allowed"
+          />
+          <CalendarClock className="h-3.5 w-3.5 shrink-0 opacity-85" />
+          <span>Dodaj v terminski plan</span>
+        </label>
       </div>
 
       {/* Pripeta spodnja vrstica: Predogled imena + Potrdi + Prenesi PDF */}
       <div className="sticky bottom-0 shrink-0 border-t border-slate-200/80 bg-white/95 p-3 backdrop-blur dark:border-slate-800 dark:bg-[#111113]/95">
         <div className="mb-2">
-          <div className="flex items-center justify-between gap-2">
-            <div className="flex items-center gap-1.5">
-              <span className="text-[10px] font-semibold uppercase tracking-wider text-slate-400 dark:text-zinc-500">
-                Ime datoteke
-              </span>
-              <span
-                className={`rounded-full px-1.5 py-0.2 text-[10px] font-medium ${
-                  activeFilenameOptions
-                    ? "bg-[#0F766E]/10 text-[#0F766E] dark:bg-[#14B8A6]/15 dark:text-[#2DD4BF]"
-                    : "bg-slate-100 text-slate-500 dark:bg-zinc-800 dark:text-zinc-400"
-                }`}
-              >
-                {activeFilenameOptions ? "Po meri" : "Privzeto"}
-              </span>
-            </div>
+          <DocumentFilenameField
+            meta={meta}
+            filenameOptions={activeFilenameOptions}
+            disabled={isConfirmedLocked}
+            onChange={(nextCustomName) =>
+              applyFieldPatch({ imeDatotekePoMeri: nextCustomName })
+            }
+          />
+          <div className="mt-1 flex justify-end">
             <button
               type="button"
               onClick={() => setRuleModalOpen(true)}
@@ -1047,9 +1090,6 @@ export function MetadataEditor() {
               Uredi pravilo
             </button>
           </div>
-          <p className="mt-1 break-all rounded-md border border-slate-200/80 bg-[#F8FAFC] px-2.5 py-1.5 font-mono text-[11px] leading-snug text-[#0F172A] dark:border-slate-800 dark:bg-[#09090B] dark:text-zinc-200">
-            {liveFilename}
-          </p>
         </div>
 
         <FilenameRuleModal
@@ -1178,7 +1218,8 @@ export function MetadataEditor() {
               <button
                 type="button"
                 onClick={handleConfirm}
-                className="inline-flex items-center justify-center gap-1.5 rounded-lg bg-[#0F766E] px-3 py-2 text-xs font-semibold text-white transition-colors hover:bg-[#0D625B] dark:bg-[#14B8A6] dark:text-[#09090B] dark:hover:bg-[#2DD4BF]"
+                title="Potrdi dokument in skoči na naslednjega (Ctrl + Enter)"
+                className="inline-flex items-center justify-center gap-1.5 rounded-lg bg-[#0F766E] px-3 py-2 text-xs font-semibold text-white transition-all duration-200 ease-out hover:bg-[#0D625B] dark:bg-[#14B8A6] dark:text-[#09090B] dark:hover:bg-[#2DD4BF]"
               >
                 {confirmFlash ? (
                   <>
@@ -1189,6 +1230,9 @@ export function MetadataEditor() {
                   <>
                     <CheckCircle2 className="h-3.5 w-3.5" />
                     <span>Potrdi dokument</span>
+                    <kbd className="ml-0.5 hidden rounded bg-white/15 px-1 py-0.5 font-mono text-[9px] font-medium text-white/90 sm:inline-block dark:bg-black/15 dark:text-[#09090B]/80">
+                      Ctrl+↵
+                    </kbd>
                   </>
                 )}
               </button>

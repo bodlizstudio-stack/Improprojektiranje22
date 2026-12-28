@@ -11,6 +11,7 @@ import {
 } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useDocumentStore } from "@/context/document-store";
+import { useToast } from "@/context/toast-store";
 import {
   FILENAME_TEMPLATE_TOKENS,
   generateDocumentFilename,
@@ -54,6 +55,7 @@ export function FilenameRuleModal({
   open: boolean;
   onClose: () => void;
 }) {
+  const { showToast } = useToast();
   const {
     filenameRule,
     geminiModel,
@@ -185,6 +187,11 @@ export function FilenameRuleModal({
 
   const handleResetToDefault = () => {
     resetFilenameRule();
+    showToast({
+      title: "Nastavitve poimenovanja so shranjene",
+      description: "Ponastavljeno na privzeto pravilo INPRO GROUP.",
+      tone: "success",
+    });
     onClose();
   };
 
@@ -193,6 +200,11 @@ export function FilenameRuleModal({
 
     if (mode === "default") {
       resetFilenameRule();
+      showToast({
+        title: "Nastavitve poimenovanja so shranjene",
+        description: "Aktivno je privzeto pravilo INPRO GROUP.",
+        tone: "success",
+      });
       onClose();
       return;
     }
@@ -240,11 +252,21 @@ export function FilenameRuleModal({
       aiInstruction: finalAiInstruction,
       summary: finalSummary,
     });
+    showToast({
+      title: "Nastavitve poimenovanja so shranjene",
+      description: finalTemplate,
+      tone: "success",
+    });
     onClose();
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4 backdrop-blur-sm">
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-label="Pravilo poimenovanja in shranjevanja"
+      className="fixed inset-0 z-[70] flex items-center justify-center bg-black/50 p-4 backdrop-blur-sm"
+    >
       <div className="max-h-[92vh] w-full max-w-2xl overflow-y-auto rounded-xl border border-slate-200 bg-white p-6 shadow-xl dark:border-[#27272A] dark:bg-[#18181B]">
         <div className="flex items-center justify-between border-b border-slate-200 pb-3 dark:border-[#27272A]">
           <div className="flex items-center gap-2.5">

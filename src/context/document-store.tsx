@@ -76,6 +76,7 @@ import {
   getBrowserFileBytes,
   readBrowserLedger,
   saveBrowserFileBytes,
+  saveBrowserFilesBatch,
   writeBrowserLedger,
   type BrowserLedgerRecord,
 } from "@/lib/storage/browser-storage";
@@ -84,11 +85,17 @@ import {
   type ZipDocumentEntry,
 } from "@/lib/zip-builder";
 import {
-  expandZipArchiveBytes,
+  expandZipArchiveDetailed,
   readFileBytesReliably,
 } from "@/lib/upload-reader";
-import { renderPdfPagesForVision } from "@/lib/pdf-vision-pages";
 import {
+  buildClientLightweightExtractPayload,
+  VERCEL_SAFE_UPLOAD_BYTES,
+} from "@/lib/client-extract-payload";
+import { renderPdfPagesForVision } from "@/lib/pdf-vision-pages";
+import { useToast } from "@/context/toast-store";
+import {
+  allocateSequentialBulkIds,
   completeBatchTimer,
   computeBatchElapsedMs,
   findNextDocumentUidAfterConfirm,
@@ -250,6 +257,7 @@ interface DocumentStoreContextValue {
   selectedDocument: WorkspaceDocument | null;
   confirmedDocuments: WorkspaceDocument[];
   startingId: number;
+  nextId: number;
   companies: CompanyOption[];
   geminiModel: AllowedGeminiModel;
   queueSpeed: QueueSpeedMode;
@@ -307,13 +315,33 @@ interface DocumentStoreContextValue {
   zipExporting: boolean;
   zipExportError: string | null;
   setZipExportError: (msg: string | null) => void;
-  downloadWorkspaceZip: () => Promise<void>;
+  downloadWorkspaceZip: () => Promise<{
+    ok: boolean;
+    fileName?: string;
+    count?: number;
+    error?: string;
+  }>;
   removeDocument: (uid: string) => void;
   clearConfirmedFromDesk: () => number;
   clearAllDocuments: () => void;
   clearBrowserWorkspaceOnLogout: () => Promise<void>;
   archiveClearLedger: () => Promise<ArchiveClearResponse>;
   updateSettings: (next: SettingsState) => void;
+  updateCompaniesRegistry: (nextCompanies: CompanyOption[]) => void;
+  importWorkspaceBackup: (payload: {
+    startingId?: number;
+    nextId?: number;
+    companies?: CompanyOption[];
+    geminiModel?: AllowedGeminiModel;
+    queueSpeed?: QueueSpeedMode;
+    filenameRule?: FilenameRuleConfig;
+    confirmedDocuments?: Array<{
+      id?: string;
+      originalFileName: string;
+      metadata: DocumentMetadata;
+      fileSizeBytes?: number | null;
+    }>;
+  }) => { ok: boolean; importedDocs: number };
   filenameRule: FilenameRuleConfig;
   updateFilenameRule: (next: FilenameRuleConfig) => void;
   resetFilenameRule: () => void;
@@ -408,9 +436,11 @@ export function DocumentStoreProvider({
 }: {
   children: React.ReactNode;
 }) {
+  const { showToast } = useToast();
   const [allDocuments, setAllDocuments] = useState<WorkspaceDocument[]>([]);
   const [selectedUid, setSelectedUid] = useState<string | null>(null);
   const [startingId, setStartingId] = useState<number>(70001);
+  const [nextId, setNextId] = useState<number>(70001);
   const [companies, setCompanies] = useState<CompanyOption[]>(DEFAULT_COMPANIES);
   const [geminiModel, setGeminiModel] =
     useState<AllowedGeminiModel>(DEFAULT_GEMINI_MODEL);
@@ -538,6 +568,7 @@ export function DocumentStoreProvider({
           parsed.startingId >= 1
         ) {
           setStartingId(parsed.startingId);
+          setNextId(parsed.startingId);
           nextIdRef.current = parsed.startingId;
         }
         let nextCompanies = companiesRef.current;
@@ -684,6 +715,8 @@ export function DocumentStoreProvider({
               valuta?: DocumentMetadata["valuta"];
               placano: DocumentMetadata["placano"];
               zalozenaSredstva: DocumentMetadata["zalozenaSredstva"];
+              vkljuciVTerminskiPlan?: boolean;
+              imeDatotekePoMeri?: string;
               originalFileName: string;
               fileExtension?: string;
               fileSizeBytes?: number | null;
@@ -715,6 +748,8 @@ export function DocumentStoreProvider({
               valuta: normalizeCurrencyCode(rec.valuta),
               placano: rec.placano,
               zalozenaSredstva: rec.zalozenaSredstva,
+              vkljuciVTerminskiPlan: Boolean(rec.vkljuciVTerminskiPlan),
+              imeDatotekePoMeri: rec.imeDatotekePoMeri ?? "",
               fileExtension:
                 rec.fileExtension ||
                 extractSafeFileExtension(rec.originalFileName) ||
@@ -763,6 +798,7 @@ export function DocumentStoreProvider({
               data.nextId
             );
             nextIdRef.current = Math.max(nextIdRef.current, data.nextId);
+            setNextId(nextIdRef.current);
           }
         })
         .catch(() => {});
@@ -776,6 +812,7 @@ export function DocumentStoreProvider({
           ledger.nextId
         );
         nextIdRef.current = Math.max(nextIdRef.current, ledger.nextId);
+        setNextId(nextIdRef.current);
       }
 
       if (ledger.documents.length === 0) return;
@@ -793,6 +830,7 @@ export function DocumentStoreProvider({
           id: rec.docId,
           datumDokumenta: rec.metadata.datumDokumenta ?? "",
           valuta: normalizeCurrencyCode(rec.metadata.valuta),
+          vkljuciVTerminskiPlan: Boolean(rec.metadata.vkljuciVTerminskiPlan),
           fileExtension:
             rec.metadata.fileExtension ||
             extractSafeFileExtension(rec.originalFileName) ||
@@ -882,8 +920,6 @@ export function DocumentStoreProvider({
             typeof modeData?.maxUploadMb === "number" &&
             modeData.maxUploadMb > 0
               ? modeData.maxUploadMb
-              : resolvedStorage === "browser"
-              ? 4
               : MAX_PDF_SIZE_MB;
 
           setAuthMode(resolvedAuth);
@@ -959,42 +995,230 @@ export function DocumentStoreProvider({
 
   const updateSettings = useCallback(
     (next: SettingsState) => {
-      setStartingId(next.startingId);
-      setCompanies(next.companies);
+      const normalizedCompanies = migrateCompaniesRegistry(next.companies).companies;
+      const safeNextId =
+        Number.isInteger(next.startingId) && next.startingId >= 1
+          ? next.startingId
+          : 70001;
+
+      setStartingId(safeNextId);
+      setNextId(safeNextId);
+      nextIdRef.current = safeNextId;
+      persistedNextIdRef.current = safeNextId;
+
+      setCompanies(normalizedCompanies);
+      companiesRef.current = normalizedCompanies;
+
       setGeminiModel(next.geminiModel);
       geminiModelRef.current = next.geminiModel;
+
       setQueueSpeed(next.queueSpeed);
       queueSpeedRef.current = next.queueSpeed;
+      adaptiveDelayMsRef.current =
+        QUEUE_DELAY_BY_SPEED[next.queueSpeed] ?? QUEUE_DELAY_BY_SPEED.auto;
+
+      setAiInfo((prev) => {
+        if (prev.mode !== "gemini") return prev;
+        return {
+          ...prev,
+          model: next.geminiModel,
+          label: `Gemini (${next.geminiModel.replace(/^gemini-/, "")})`,
+        };
+      });
+
       try {
         localStorage.setItem(
           SETTINGS_STORAGE_KEY,
           JSON.stringify({
-            ...next,
+            startingId: safeNextId,
+            companies: normalizedCompanies,
+            geminiModel: next.geminiModel,
+            queueSpeed: next.queueSpeed,
             queueSpeedMigrationVersion: QUEUE_SPEED_MIGRATION_VERSION,
           })
         );
       } catch {
         // Ignore storage errors
       }
+
+      if (storageModeRef.current === "browser") {
+        const confirmedDocs = allDocumentsRef.current.filter(
+          (d) => d.status === "confirmed"
+        );
+        const records: BrowserLedgerRecord[] = confirmedDocs.map((d) => ({
+          id: d.uid,
+          docId: d.metadata.id,
+          metadata: d.metadata,
+          originalFileName: d.originalFileName,
+          fileSizeBytes:
+            d.fileSizeBytes ??
+            d.fileBytes?.byteLength ??
+            d.file?.size ??
+            null,
+          archivedOffDesk: Boolean(d.archivedOffDesk),
+          confirmedAt: new Date().toISOString(),
+        }));
+        writeBrowserLedger(records, safeNextId);
+      }
+
       void refreshAiUsage(next.geminiModel);
-      if (allDocuments.length === 0) {
-        nextIdRef.current = Math.max(
-          persistedNextIdRef.current,
-          next.startingId
+    },
+    [refreshAiUsage]
+  );
+
+  const updateCompaniesRegistry = useCallback(
+    (nextCompanies: CompanyOption[]) => {
+      const normalizedCompanies =
+        migrateCompaniesRegistry(nextCompanies).companies;
+      setCompanies(normalizedCompanies);
+      companiesRef.current = normalizedCompanies;
+      try {
+        localStorage.setItem(
+          SETTINGS_STORAGE_KEY,
+          JSON.stringify({
+            startingId: nextIdRef.current,
+            companies: normalizedCompanies,
+            geminiModel: geminiModelRef.current,
+            queueSpeed: queueSpeedRef.current,
+            queueSpeedMigrationVersion: QUEUE_SPEED_MIGRATION_VERSION,
+          })
         );
-      } else {
-        const maxExisting = allDocuments.reduce(
-          (max, doc) => Math.max(max, doc.metadata.id),
-          next.startingId - 1
-        );
-        nextIdRef.current = Math.max(
-          persistedNextIdRef.current,
-          next.startingId,
-          maxExisting + 1
-        );
+      } catch {
+        // Ignore storage errors
       }
     },
-    [allDocuments, refreshAiUsage]
+    []
+  );
+
+  const importWorkspaceBackup = useCallback(
+    (payload: {
+      startingId?: number;
+      nextId?: number;
+      companies?: CompanyOption[];
+      geminiModel?: AllowedGeminiModel;
+      queueSpeed?: QueueSpeedMode;
+      filenameRule?: FilenameRuleConfig;
+      confirmedDocuments?: Array<{
+        id?: string;
+        originalFileName: string;
+        metadata: DocumentMetadata;
+        fileSizeBytes?: number | null;
+      }>;
+    }): { ok: boolean; importedDocs: number } => {
+      const resolvedCompanies =
+        Array.isArray(payload.companies) && payload.companies.length > 0
+          ? migrateCompaniesRegistry(payload.companies).companies
+          : companiesRef.current;
+      const resolvedModel =
+        payload.geminiModel && isAllowedGeminiModel(payload.geminiModel)
+          ? payload.geminiModel
+          : geminiModelRef.current;
+      const resolvedSpeed =
+        payload.queueSpeed === "auto" ||
+        payload.queueSpeed === "fast" ||
+        payload.queueSpeed === "free_safe"
+          ? payload.queueSpeed
+          : queueSpeedRef.current;
+      const rawNextId =
+        typeof payload.nextId === "number" &&
+        Number.isInteger(payload.nextId) &&
+        payload.nextId >= 1
+          ? payload.nextId
+          : typeof payload.startingId === "number" &&
+            Number.isInteger(payload.startingId) &&
+            payload.startingId >= 1
+          ? payload.startingId
+          : nextIdRef.current;
+
+      let importedDocs = 0;
+      if (
+        Array.isArray(payload.confirmedDocuments) &&
+        payload.confirmedDocuments.length > 0
+      ) {
+        const mapped: WorkspaceDocument[] = payload.confirmedDocuments
+          .filter((item) => item && item.metadata && item.originalFileName)
+          .map((item) => {
+            const uid =
+              item.id && typeof item.id === "string"
+                ? item.id
+                : crypto.randomUUID();
+            return {
+              uid,
+              originalFileName: item.originalFileName,
+              file: null,
+              fileBytes: null,
+              fileSizeBytes: item.fileSizeBytes ?? null,
+              previewUrl: "",
+              status: "confirmed" as const,
+              metadata: {
+                ...item.metadata,
+                datumDokumenta: item.metadata.datumDokumenta ?? "",
+                valuta: normalizeCurrencyCode(item.metadata.valuta),
+                vkljuciVTerminskiPlan: Boolean(
+                  item.metadata.vkljuciVTerminskiPlan
+                ),
+                fileExtension:
+                  item.metadata.fileExtension ||
+                  extractSafeFileExtension(item.originalFileName) ||
+                  ".pdf",
+              },
+              confidence: {
+                ...DEFAULT_CONFIDENCE,
+                datumPrejema: "high",
+                mesecObracuna: "high",
+                naslovnik: "high",
+                vrstaStoritve: "high",
+              },
+              missingFields: [],
+              warnings: [],
+              dbId: null,
+              localArchiveRelPath: null,
+              archiveState: "saved",
+              archiveSummary: "Uvoženo iz varnostne kopije",
+              archiveWarnings: [],
+              archivedOffDesk: true,
+            };
+          });
+        if (mapped.length > 0) {
+          setAllDocuments((prev) => {
+            const existingIds = new Set(prev.map((d) => d.metadata.id));
+            const uniqueNew = mapped.filter(
+              (doc) => !existingIds.has(doc.metadata.id)
+            );
+            importedDocs = uniqueNew.length;
+            return uniqueNew.length > 0 ? [...uniqueNew, ...prev] : prev;
+          });
+        }
+      }
+
+      if (payload.filenameRule) {
+        const parsedRule = FilenameRuleConfigSchema.safeParse(
+          payload.filenameRule
+        );
+        if (parsedRule.success) {
+          setFilenameRule(parsedRule.data);
+          filenameRuleRef.current = parsedRule.data;
+          try {
+            localStorage.setItem(
+              FILENAME_RULE_STORAGE_KEY,
+              JSON.stringify(parsedRule.data)
+            );
+          } catch {
+            // Ignore storage errors
+          }
+        }
+      }
+
+      updateSettings({
+        startingId: rawNextId,
+        companies: resolvedCompanies,
+        geminiModel: resolvedModel,
+        queueSpeed: resolvedSpeed,
+      });
+
+      return { ok: true, importedDocs };
+    },
+    [updateSettings]
   );
 
   const updateFilenameRule = useCallback((next: FilenameRuleConfig) => {
@@ -1034,15 +1258,16 @@ export function DocumentStoreProvider({
         (max, d) => Math.max(max, d.metadata.id),
         70000
       );
-      const nextId = Math.max(
+      const nextIdVal = Math.max(
         70001,
         persistedNextIdRef.current,
         nextIdRef.current,
         minNextId ?? 70001,
         maxDocId + 1
       );
-      persistedNextIdRef.current = nextId;
-      nextIdRef.current = nextId;
+      persistedNextIdRef.current = nextIdVal;
+      nextIdRef.current = nextIdVal;
+      setNextId(nextIdVal);
 
       const records: BrowserLedgerRecord[] = confirmedDocs.map((d) => ({
         id: d.uid,
@@ -1057,7 +1282,7 @@ export function DocumentStoreProvider({
         archivedOffDesk: Boolean(d.archivedOffDesk),
         confirmedAt: new Date().toISOString(),
       }));
-      writeBrowserLedger(records, nextId);
+      writeBrowserLedger(records, nextIdVal);
     },
     []
   );
@@ -1349,7 +1574,7 @@ export function DocumentStoreProvider({
           nextId,
           hasIssueDateColumn: Boolean(payload.hasIssueDateColumn),
           issueDateColumnHeader: payload.issueDateColumnHeader ?? "DATUM DOKUMENTA",
-          issueDateColumnLetter: payload.issueDateColumnLetter ?? "R",
+          issueDateColumnLetter: payload.issueDateColumnLetter ?? "P",
           willAddIssueDateColumn: payload.willAddIssueDateColumn ?? true,
         });
 
@@ -1481,7 +1706,6 @@ export function DocumentStoreProvider({
 
         try {
           const retryCount = item.retryCount ?? 0;
-          const formData = new FormData();
           let uploadBytes = item.fileBytes;
           if (!uploadBytes || uploadBytes.byteLength === 0) {
             try {
@@ -1495,38 +1719,23 @@ export function DocumentStoreProvider({
               "Datoteka nima berljivih bajtov za AI analizo. Naložite dokument znova."
             );
           }
-          const uploadFile = new File([uploadBytes.slice()], item.file.name, {
-            type: item.file.type || getMimeTypeForFileName(item.file.name),
-            lastModified: item.file.lastModified,
-          });
-          formData.append("file", uploadFile);
+
+          const effectiveModel = item.handwritingMode
+            ? HANDWRITING_PRECISION_MODEL
+            : item.modelOverride ?? geminiModelRef.current;
+          const currentRule = filenameRuleRef.current;
+          const resolvedMime =
+            item.file.type || getMimeTypeForFileName(item.file.name);
+          const isBrowserLargeFile =
+            storageModeRef.current === "browser" &&
+            uploadBytes.byteLength > VERCEL_SAFE_UPLOAD_BYTES;
+
+          const formData = new FormData();
           formData.append("companies", JSON.stringify(companiesRef.current));
-          formData.append(
-            "model",
-            item.handwritingMode
-              ? HANDWRITING_PRECISION_MODEL
-              : item.modelOverride ?? geminiModelRef.current
-          );
-          if (item.forceVision || item.handwritingMode) {
-            formData.append("forceVision", "1");
-          }
-          if (item.handwritingMode) {
-            formData.append("handwritingMode", "1");
-          }
-          if (item.pageImages && item.pageImages.length > 0) {
-            item.pageImages.forEach((page, index) => {
-              formData.append(
-                `pageImage${index}`,
-                new File([page.bytes.slice()], page.fileName, {
-                  type: page.mimeType,
-                })
-              );
-            });
-          }
+          formData.append("model", effectiveModel);
           if (retryCount < 3) {
             formData.append("allowRetry429", "1");
           }
-          const currentRule = filenameRuleRef.current;
           if (
             currentRule.mode === "custom" &&
             currentRule.aiInstruction.trim().length > 0
@@ -1537,10 +1746,120 @@ export function DocumentStoreProvider({
             );
           }
 
-          const response = await fetch("/api/extract", {
-            method: "POST",
-            body: formData,
-          });
+          if (isBrowserLargeFile) {
+            const clientPayload = await buildClientLightweightExtractPayload({
+              bytes: uploadBytes,
+              fileName: item.file.name,
+              mimeType: resolvedMime,
+              forceVision: item.forceVision,
+              handwritingMode: item.handwritingMode,
+            });
+
+            if (clientPayload.mode === "client-manual") {
+              if (!cancelledUidsRef.current.has(item.uid)) {
+                setAllDocuments((prev) =>
+                  prev.map((doc) =>
+                    doc.uid === item.uid
+                      ? {
+                          ...doc,
+                          status: "manual",
+                          provider: "manual",
+                          providerLabel: "Ročni vnos (velika datoteka)",
+                          processingStartedAt: null,
+                          processingLabel: null,
+                          error: undefined,
+                          warnings: [clientPayload.manualWarning],
+                        }
+                      : doc
+                  )
+                );
+              }
+              batchCompletedRef.current += 1;
+              currentProcessingStartedAtRef.current = null;
+              syncQueueProgress(true);
+              continue;
+            }
+
+            formData.append("fileName", item.file.name);
+            formData.append("originalSizeBytes", String(uploadBytes.byteLength));
+            if (clientPayload.clientExtractedText) {
+              formData.append(
+                "clientExtractedText",
+                clientPayload.clientExtractedText
+              );
+            }
+            if (clientPayload.mode === "client-vision") {
+              formData.append("forceVision", "1");
+              if (item.handwritingMode) {
+                formData.append("handwritingMode", "1");
+              }
+              clientPayload.visionImages.forEach((page, index) => {
+                formData.append(
+                  `pageImage${index}`,
+                  new File([page.bytes.slice()], page.fileName, {
+                    type: page.mimeType,
+                  })
+                );
+              });
+            }
+          } else {
+            const uploadFile = new File([uploadBytes.slice()], item.file.name, {
+              type: resolvedMime,
+              lastModified: item.file.lastModified,
+            });
+            formData.append("file", uploadFile);
+            if (item.forceVision || item.handwritingMode) {
+              formData.append("forceVision", "1");
+            }
+            if (item.handwritingMode) {
+              formData.append("handwritingMode", "1");
+            }
+            if (item.pageImages && item.pageImages.length > 0) {
+              item.pageImages.forEach((page, index) => {
+                formData.append(
+                  `pageImage${index}`,
+                  new File([page.bytes.slice()], page.fileName, {
+                    type: page.mimeType,
+                  })
+                );
+              });
+            }
+          }
+
+          let response: Response;
+          try {
+            response = await fetch("/api/extract", {
+              method: "POST",
+              body: formData,
+            });
+          } catch (networkErr) {
+            if (retryCount < 3) {
+              const waitMs = Math.min(8_000, 2_000 * 2 ** retryCount);
+              queueRef.current.push({
+                ...item,
+                retryCount: retryCount + 1,
+              });
+              setAllDocuments((prev) =>
+                prev.map((doc) =>
+                  doc.uid === item.uid
+                    ? {
+                        ...doc,
+                        status: "queued",
+                        processingStartedAt: null,
+                        processingLabel: `Ponovni poskus (${retryCount + 1}/3) zaradi omrežne napake...`,
+                      }
+                    : doc
+                )
+              );
+              currentProcessingStartedAtRef.current = null;
+              syncQueueProgress(true);
+              await new Promise((resolve) => setTimeout(resolve, waitMs));
+              continue;
+            }
+            throw networkErr instanceof Error
+              ? new Error(`Omrežna napaka pri AI klicu: ${networkErr.message}`)
+              : new Error("Omrežna napaka pri AI klicu.");
+          }
 
           if (!response.ok) {
             const errData = (await response.json().catch(() => ({}))) as {
@@ -1588,6 +1907,35 @@ export function DocumentStoreProvider({
               }
               cooldownSecondsRef.current = 0;
               syncQueueProgress(true);
+              continue;
+            }
+
+            if (
+              (response.status === 502 ||
+                response.status === 504 ||
+                (response.status === 500 && errData.retryable)) &&
+              retryCount < 3
+            ) {
+              const waitMs = Math.min(8_000, 2_000 * 2 ** retryCount);
+              queueRef.current.push({
+                ...item,
+                retryCount: retryCount + 1,
+              });
+              setAllDocuments((prev) =>
+                prev.map((doc) =>
+                  doc.uid === item.uid
+                    ? {
+                        ...doc,
+                        status: "queued",
+                        processingStartedAt: null,
+                        processingLabel: `Ponovni poskus (${retryCount + 1}/3)...`,
+                      }
+                    : doc
+                )
+              );
+              currentProcessingStartedAtRef.current = null;
+              syncQueueProgress(true);
+              await new Promise((resolve) => setTimeout(resolve, waitMs));
               continue;
             }
 
@@ -1785,8 +2133,17 @@ export function DocumentStoreProvider({
         batchTotalRef.current = 0;
         batchCompletedRef.current = 0;
         queuePausedRef.current = false;
+        syncQueueProgress(false);
+      } else {
+        syncQueueProgress(true);
+        if (!queuePausedRef.current) {
+          setTimeout(() => {
+            if (!queueRunningRef.current && queueRef.current.length > 0) {
+              void drainQueue();
+            }
+          }, 0);
+        }
       }
-      syncQueueProgress(false);
     }
   }, [refreshAiUsage, syncQueueProgress]);
 
@@ -1823,28 +2180,52 @@ export function DocumentStoreProvider({
       const maxUploadBytes = maxUploadMbRef.current * 1024 * 1024;
       const isBrowserMode = storageModeRef.current === "browser";
       const formatSizeError = (fileName: string, byteSize: number) => {
-        if (isBrowserMode) {
-          const sizeMb = (byteSize / (1024 * 1024))
-            .toFixed(1)
-            .replace(".", ",");
-          return `"${fileName}" (${sizeMb} MB) presega spletno omejitev ${maxUploadMbRef.current} MB na posamezno datoteko za AI branje. Datoteko stisnite ali razdelite.`;
-        }
-        return `"${fileName}" presega omejitev ${MAX_PDF_SIZE_MB} MB.`;
+        const sizeMb = (byteSize / (1024 * 1024))
+          .toFixed(1)
+          .replace(".", ",");
+        return `"${fileName}" (${sizeMb} MB) presega omejitev ${maxUploadMbRef.current} MB na posamezno datoteko.`;
       };
 
-      // Vse vhodne datoteke preberemo hkrati vzporedno, preden brskalnik sprosti začasne ročaje
-      const readResults = await Promise.all(
-        files.map(async (file) => {
-          const ext = extractSafeFileExtension(file.name);
-          const isPermitted = ext === ".zip" || isAllowedUploadExtension(ext);
-          if (!isPermitted) {
-            return { file, ext, bytes: new Uint8Array(0), blocked: true, failed: false };
-          }
-          try {
-            const bytes = await readFileBytesReliably(file);
-            return { file, ext, bytes, blocked: false, failed: false };
-          } catch {
-            return { file, ext, bytes: new Uint8Array(0), blocked: false, failed: true };
+      // Branje z omejeno sočasnostjo (do 6 hkrati), da brskalnik ne izčrpa ročajev pri velikih bulk paketih
+      const readResults = new Array<{
+        file: File;
+        ext: string;
+        bytes: Uint8Array;
+        blocked: boolean;
+        failed: boolean;
+      }>(files.length);
+      let readCursor = 0;
+      const workerCount = Math.max(1, Math.min(6, files.length));
+      await Promise.all(
+        Array.from({ length: workerCount }, async () => {
+          while (true) {
+            const idx = readCursor++;
+            if (idx >= files.length) break;
+            const file = files[idx]!;
+            const ext = extractSafeFileExtension(file.name);
+            const isPermitted = ext === ".zip" || isAllowedUploadExtension(ext);
+            if (!isPermitted) {
+              readResults[idx] = {
+                file,
+                ext,
+                bytes: new Uint8Array(0),
+                blocked: true,
+                failed: false,
+              };
+              continue;
+            }
+            try {
+              const bytes = await readFileBytesReliably(file);
+              readResults[idx] = { file, ext, bytes, blocked: false, failed: false };
+            } catch {
+              readResults[idx] = {
+                file,
+                ext,
+                bytes: new Uint8Array(0),
+                blocked: false,
+                failed: true,
+              };
+            }
           }
         })
       );
@@ -1866,9 +2247,15 @@ export function DocumentStoreProvider({
 
         if (ext === ".zip" && bytes.byteLength > 0) {
           try {
-            const zipEntries = await expandZipArchiveBytes(bytes);
-            if (zipEntries.length === 0) {
-              errors.push(`"${file.name}": ZIP arhiv ne vsebuje veljavnih dokumentov.`);
+            const { files: zipEntries, emptyFileNames: zipEmpty } =
+              await expandZipArchiveDetailed(bytes);
+            for (const emptyName of zipEmpty) {
+              errors.push(`"${emptyName}" v "${file.name}": datoteka je prazna (0 B).`);
+            }
+            if (zipEntries.length === 0 && zipEmpty.length === 0) {
+              errors.push(
+                `"${file.name}": ZIP arhiv ne vsebuje veljavnih dokumentov.`
+              );
               continue;
             }
             for (const entry of zipEntries) {
@@ -1937,45 +2324,77 @@ export function DocumentStoreProvider({
 
       if (emptyFileNames.length === 1) {
         errors.push(
-          `Datoteka "${emptyFileNames[0]}" ima 0 B (brskalnik ni prejel vsebine). Če ste jo povlekli iz odprtega ZIP okna, raje povlecite celotno .zip datoteko sem ali pa mapo najprej razpakirajte in uporabite gumb »Dodaj datoteke«.`
+          `"${emptyFileNames[0]}": datoteka ima 0 B (brskalnik ni prejel vsebine). Če ste jo povlekli iz odprtega ZIP okna, povlecite celotno .zip datoteko ali jo najprej razpakirajte.`
         );
       } else if (emptyFileNames.length > 1) {
-        const previewList = emptyFileNames.slice(0, 3).join(", ");
-        const extraSuffix =
-          emptyFileNames.length > 3
-            ? ` in še ${emptyFileNames.length - 3}`
-            : "";
-        errors.push(
-          `${emptyFileNames.length} datotek ima 0 B (brskalnik ni prejel vsebine: ${previewList}${extraSuffix}). Če ste jih povlekli iz odprtega ZIP okna v Raziskovalcu, raje povlecite celotno .zip datoteko neposredno sem ali mapo najprej razpakirajte in uporabite gumb »Dodaj datoteke«.`
+        for (const name of emptyFileNames) {
+          errors.push(`"${name}": datoteka ima 0 B (prazna ali nedostopna vsebina).`);
+        }
+      }
+
+      const acceptedCount = bufferedFiles.length;
+      const rejectedCount = errors.length;
+      const totalAttempted = acceptedCount + rejectedCount;
+
+      if (rejectedCount === 1) {
+        setUploadError(
+          acceptedCount > 0
+            ? `Naloženih ${acceptedCount}/${totalAttempted} datotek. Zavrnjena datoteka:\n• ${errors[0]!}`
+            : errors[0]!
+        );
+      } else if (rejectedCount > 1) {
+        const header =
+          acceptedCount > 0
+            ? `Naloženih ${acceptedCount}/${totalAttempted} datotek. Zavrnjene datoteke (${rejectedCount}):`
+            : `Zavrnjene datoteke (${rejectedCount}):`;
+        setUploadError(
+          `${header}\n${errors.map((e) => `• ${e}`).join("\n")}`
         );
       }
 
-      if (errors.length === 1) {
-        setUploadError(errors[0]!);
-      } else if (errors.length > 1) {
-        setUploadError(
-          `Zavrnjene datoteke (${errors.length}):\n${errors
-            .map((e) => `• ${e}`)
-            .join("\n")}`
-        );
+      if (acceptedCount === 0) {
+        if (totalAttempted > 0) {
+          showToast({
+            title: `Naloženih 0/${totalAttempted} datotek`,
+            description: errors[0] || "Nobena datoteka ni bila sprejeta.",
+            tone: "error",
+            durationMs: 5000,
+          });
+        }
+        return;
       }
-      if (bufferedFiles.length === 0) return;
 
       const batchDateSl =
         isoDateToSlovenianDate(batchReceiptDateIsoRef.current) ||
         getTodaySlovenianDate();
       const initialDates = deriveDateFields(batchDateSl);
+      const currentCompanies = companiesRef.current;
       const defaultCompany =
-        companies.find((c) => c.code === MAIN_COMPANY_CODE) ??
-        companies.find(
+        currentCompanies.find((c) => c.code === MAIN_COMPANY_CODE) ??
+        currentCompanies.find(
           (c) => c.name.toUpperCase() === "INPRO GROUP D.O.O."
         ) ??
-        companies[0] ??
+        currentCompanies[0] ??
         DEFAULT_COMPANIES[0]!;
 
-      const staged = bufferedFiles.map(({ file, bytes }) => {
-        const uid = crypto.randomUUID();
-        const assignedId = nextIdRef.current++;
+      // Deterministična, nepodvojena dodelitev UID-jev in zaporednih ID-jev v eni atomski posodobitvi
+      const existingIdsSnapshot = allDocumentsRef.current.map(
+        (d) => d.metadata.id
+      );
+      const { ids: allocatedIds, nextIdAfter } = allocateSequentialBulkIds(
+        nextIdRef.current,
+        existingIdsSnapshot,
+        bufferedFiles.length
+      );
+      nextIdRef.current = nextIdAfter;
+      setNextId(nextIdAfter);
+
+      const staged = bufferedFiles.map(({ file, bytes }, idx) => {
+        const assignedId = allocatedIds[idx]!;
+        const uid =
+          typeof crypto !== "undefined" && "randomUUID" in crypto
+            ? crypto.randomUUID()
+            : `doc-${assignedId}-${Date.now()}-${idx}`;
         const previewUrl = URL.createObjectURL(file);
         urlsRef.current.add(previewUrl);
         const ext = extractSafeFileExtension(file.name) || ".pdf";
@@ -2024,6 +2443,8 @@ export function DocumentStoreProvider({
             valuta: "EUR",
             placano: "",
             zalozenaSredstva: "",
+            vkljuciVTerminskiPlan: false,
+            imeDatotekePoMeri: "",
             fileExtension: ext,
           },
           confidence: { ...DEFAULT_CONFIDENCE },
@@ -2034,8 +2455,45 @@ export function DocumentStoreProvider({
       });
 
       const stagedDocs = staged.map((s) => s.doc);
-      setAllDocuments((prev) => [...prev, ...stagedDocs]);
+      setAllDocuments((prev) => {
+        const existingUids = new Set(prev.map((d) => d.uid));
+        const uniqueStaged = stagedDocs.filter((d) => !existingUids.has(d.uid));
+        return [...prev, ...uniqueStaged];
+      });
       setSelectedUid((prev) => prev ?? stagedDocs[0]?.uid ?? null);
+
+      // V brskalniškem načinu shrani originalne bajte (do 50 MB) zaporedno v IndexedDB brez sesutja transakcije
+      if (isBrowserMode) {
+        void saveBrowserFilesBatch(
+          staged.map((s) => ({
+            uid: s.doc.uid,
+            fileName: s.doc.originalFileName,
+            mimeType:
+              s.doc.file?.type || getMimeTypeForFileName(s.doc.originalFileName),
+            bytes: s.bytes,
+          })),
+          5
+        );
+      }
+
+      if (rejectedCount === 0) {
+        showToast({
+          title: `Naloženih ${acceptedCount}/${totalAttempted} datotek`,
+          description:
+            acceptedCount === 1
+              ? stagedDocs[0]?.originalFileName
+              : "Vse datoteke so uspešno dodane v obdelavo.",
+          tone: "success",
+          durationMs: 3600,
+        });
+      } else {
+        showToast({
+          title: `Naloženih ${acceptedCount}/${totalAttempted} datotek (${rejectedCount} zavrnjenih)`,
+          description: errors[0],
+          tone: "warning",
+          durationMs: 5500,
+        });
+      }
 
       const aiItems = staged.filter((s) => s.isAiCapable);
       if (aiItems.length > 0) {
@@ -2058,7 +2516,7 @@ export function DocumentStoreProvider({
         void drainQueue();
       }
     },
-    [companies, drainQueue, syncQueueProgress]
+    [drainQueue, showToast, syncQueueProgress]
   );
 
   const reanalyzeDocument = useCallback(
@@ -2205,17 +2663,23 @@ export function DocumentStoreProvider({
       let pageImages:
         | Array<{ mimeType: string; bytes: Uint8Array; fileName: string }>
         | undefined;
-      if (handwritingMode && isPdfFileName(targetFile.name)) {
-        const rendered = await renderPdfPagesForVision(targetBytes, {
-          maxPages: 3,
-          scale: 2,
-          maxTotalBytes: Math.max(
-            512 * 1024,
-            maxUploadMbRef.current * 1024 * 1024 - resolvedByteSize - 64 * 1024
-          ),
-        });
-        if (rendered.length > 0) {
-          pageImages = rendered;
+      const willUseClientLightweight =
+        storageModeRef.current === "browser" &&
+        resolvedByteSize > VERCEL_SAFE_UPLOAD_BYTES;
+      if (handwritingMode && isPdfFileName(targetFile.name) && !willUseClientLightweight) {
+        const remainingVisionBudget =
+          maxUploadMbRef.current * 1024 * 1024 -
+          resolvedByteSize -
+          192 * 1024;
+        if (remainingVisionBudget >= 256 * 1024) {
+          const rendered = await renderPdfPagesForVision(targetBytes, {
+            maxPages: 3,
+            scale: 2,
+            maxTotalBytes: remainingVisionBudget,
+          });
+          if (rendered.length > 0) {
+            pageImages = rendered;
+          }
         }
       }
 
@@ -2444,7 +2908,9 @@ export function DocumentStoreProvider({
             storageModeRef.current !== "browser" &&
             doc.status === "confirmed" &&
             doc.dbId &&
-            (patch.placano !== undefined || patch.zalozenaSredstva !== undefined)
+            (patch.placano !== undefined ||
+              patch.zalozenaSredstva !== undefined ||
+              patch.vkljuciVTerminskiPlan !== undefined)
           ) {
             void fetch(
               `/api/documents/${encodeURIComponent(doc.dbId)}`,
@@ -3162,7 +3628,12 @@ export function DocumentStoreProvider({
     }
   }, [persistBrowserBytes, persistConfirmedDocument, syncBrowserLedger]);
 
-  const downloadWorkspaceZip = useCallback(async () => {
+  const downloadWorkspaceZip = useCallback(async (): Promise<{
+    ok: boolean;
+    fileName?: string;
+    count?: number;
+    error?: string;
+  }> => {
     setZipExportError(null);
     const readyDocs = allDocumentsRef.current.filter(
       (d) =>
@@ -3171,10 +3642,9 @@ export function DocumentStoreProvider({
         d.status !== "processing"
     );
     if (readyDocs.length === 0) {
-      setZipExportError(
-        "Na Delovni mizi ni obdelanih dokumentov za ZIP prenos."
-      );
-      return;
+      const msg = "Na Delovni mizi ni obdelanih dokumentov za ZIP prenos.";
+      setZipExportError(msg);
+      return { ok: false, error: msg };
     }
 
     setZipExporting(true);
@@ -3249,12 +3719,14 @@ export function DocumentStoreProvider({
       anchor.click();
       anchor.remove();
       setTimeout(() => URL.revokeObjectURL(url), 1500);
+      return { ok: true, fileName: downloadName, count: entries.length };
     } catch (err) {
-      setZipExportError(
+      const msg =
         err instanceof Error
           ? err.message
-          : "Prenos preimenovanih datotek v ZIP arhivu ni uspel."
-      );
+          : "Prenos preimenovanih datotek v ZIP arhivu ni uspel.";
+      setZipExportError(msg);
+      return { ok: false, error: msg };
     } finally {
       setZipExporting(false);
     }
@@ -3641,6 +4113,7 @@ export function DocumentStoreProvider({
       selectedDocument,
       confirmedDocuments,
       startingId,
+      nextId,
       companies,
       geminiModel,
       queueSpeed,
@@ -3688,6 +4161,8 @@ export function DocumentStoreProvider({
       clearBrowserWorkspaceOnLogout,
       archiveClearLedger,
       updateSettings,
+      updateCompaniesRegistry,
+      importWorkspaceBackup,
       filenameRule,
       updateFilenameRule,
       resetFilenameRule,
@@ -3702,6 +4177,7 @@ export function DocumentStoreProvider({
       selectedDocument,
       confirmedDocuments,
       startingId,
+      nextId,
       companies,
       geminiModel,
       queueSpeed,
@@ -3746,6 +4222,8 @@ export function DocumentStoreProvider({
       clearBrowserWorkspaceOnLogout,
       archiveClearLedger,
       updateSettings,
+      updateCompaniesRegistry,
+      importWorkspaceBackup,
       filenameRule,
       updateFilenameRule,
       resetFilenameRule,

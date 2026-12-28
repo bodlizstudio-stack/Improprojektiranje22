@@ -4,6 +4,7 @@ import {
   ChevronLeft,
   ChevronRight,
   Download,
+  ExternalLink,
   FileCode2,
   FileSearch,
   FileText,
@@ -154,7 +155,7 @@ export function PdfPreview() {
 
   if (!selectedDocument) {
     return (
-      <div className="flex h-full min-h-[480px] flex-col items-center justify-center rounded-xl border border-slate-200/80 bg-white p-6 text-center dark:border-slate-800 dark:bg-[#111113]">
+      <div className="flex h-full min-h-[360px] flex-col items-center justify-center rounded-xl border border-slate-200/80 bg-white p-6 text-center dark:border-slate-800 dark:bg-[#111113] lg:min-h-0">
         <FileSearch className="mb-3 h-9 w-9 text-slate-300 dark:text-zinc-700" />
         <p className="text-sm font-medium text-slate-600 dark:text-zinc-300">
           Predogled dokumenta
@@ -245,22 +246,36 @@ export function PdfPreview() {
             </>
           )}
           {selectedDocument.previewUrl && (
-            <a
-              href={selectedDocument.previewUrl}
-              download={selectedDocument.originalFileName}
-              title="Prenesi izvirno datoteko"
-              className="rounded p-1 text-slate-500 hover:bg-white hover:text-[#0F172A] dark:text-zinc-400 dark:hover:bg-zinc-800 dark:hover:text-zinc-100"
-            >
-              <Download className="h-3.5 w-3.5" />
-            </a>
+            <>
+              <a
+                href={selectedDocument.previewUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                title="Odpri v novem zavihku"
+                aria-label="Odpri v novem zavihku"
+                className="rounded p-1 text-slate-500 hover:bg-white hover:text-[#0F172A] dark:text-zinc-400 dark:hover:bg-zinc-800 dark:hover:text-zinc-100"
+              >
+                <ExternalLink className="h-3.5 w-3.5" />
+              </a>
+              <a
+                href={selectedDocument.previewUrl}
+                download={selectedDocument.originalFileName}
+                title="Prenesi izvirno datoteko"
+                aria-label="Prenesi izvirno datoteko"
+                className="rounded p-1 text-slate-500 hover:bg-white hover:text-[#0F172A] dark:text-zinc-400 dark:hover:bg-zinc-800 dark:hover:text-zinc-100"
+              >
+                <Download className="h-3.5 w-3.5" />
+              </a>
+            </>
           )}
         </div>
       </div>
 
-      <div className="relative flex-1 overflow-auto bg-slate-100/80 p-3 dark:bg-[#09090B]">
+      <div className="quiet-scroll relative flex-1 overflow-auto bg-slate-100/80 p-3 dark:bg-[#09090B]">
         {loading && (
-          <div className="absolute right-3 top-3 z-10 rounded-md bg-white/95 px-2 py-1 text-[11px] font-medium text-slate-500 ring-1 ring-slate-200/80 dark:bg-zinc-900/95 dark:text-zinc-400 dark:ring-slate-800">
-            Nalagam...
+          <div className="animate-soft-fade absolute right-3 top-3 z-10 inline-flex items-center gap-1.5 rounded-md bg-white/95 px-2.5 py-1 text-[11px] font-medium text-slate-500 shadow-sm ring-1 ring-slate-200/80 dark:bg-zinc-900/95 dark:text-zinc-400 dark:ring-slate-800">
+            <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-[#0F766E] dark:bg-[#14B8A6]" />
+            <span>Nalagam...</span>
           </div>
         )}
 
@@ -415,7 +430,9 @@ export function PdfPreview() {
           <div className="flex min-h-full items-start justify-center">
             <canvas
               ref={canvasRef}
-              className="rounded bg-white shadow-sm ring-1 ring-slate-200/80 dark:ring-slate-800"
+              className={`rounded bg-white shadow-sm ring-1 ring-slate-200/80 transition-opacity duration-200 ease-out dark:ring-slate-800 ${
+                loading ? "opacity-60" : "opacity-100"
+              }`}
             />
           </div>
         )}

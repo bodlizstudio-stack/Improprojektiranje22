@@ -238,3 +238,41 @@ export function migrateWorkspaceQueueSpeed(
 
   return { queueSpeed: DEFAULT_QUEUE_SPEED, migrated: true };
 }
+
+/**
+ * Deterministično dodeli zaporedne, strogo naraščajoče in nepodvojene ID-je
+ * za celoten bulk izbor dokumentov brez trkov z obstoječimi dokumenti.
+ */
+export function allocateSequentialBulkIds(
+  startNextId: number,
+  existingIds: Iterable<number>,
+  count: number
+): { ids: number[]; nextIdAfter: number } {
+  const safeCount = Math.max(0, Math.floor(count));
+  const used = new Set<number>();
+  let maxExisting = 0;
+  for (const id of existingIds) {
+    if (Number.isInteger(id) && id >= 1) {
+      used.add(id);
+      if (id > maxExisting) maxExisting = id;
+    }
+  }
+  const baseStart =
+    Number.isInteger(startNextId) && startNextId >= 1 ? startNextId : 70001;
+  let candidate = Math.max(baseStart, maxExisting + 1);
+  const ids: number[] = [];
+
+  for (let i = 0; i < safeCount; i++) {
+    while (used.has(candidate)) {
+      candidate += 1;
+    }
+    ids.push(candidate);
+    used.add(candidate);
+    candidate += 1;
+  }
+
+  return {
+    ids,
+    nextIdAfter: candidate,
+  };
+}

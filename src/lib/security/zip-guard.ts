@@ -1,8 +1,8 @@
 import JSZip from "jszip";
 
 export const MAX_ZIP_ENTRIES = 200;
-export const MAX_ZIP_ENTRY_UNCOMPRESSED_BYTES = 25 * 1024 * 1024; // 25 MB
-export const MAX_ZIP_TOTAL_UNCOMPRESSED_BYTES = 100 * 1024 * 1024; // 100 MB
+export const MAX_ZIP_ENTRY_UNCOMPRESSED_BYTES = 50 * 1024 * 1024; // 50 MB
+export const MAX_ZIP_TOTAL_UNCOMPRESSED_BYTES = 250 * 1024 * 1024; // 250 MB
 
 export class ZipLimitError extends Error {
   constructor(message: string) {

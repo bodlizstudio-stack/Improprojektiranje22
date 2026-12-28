@@ -194,11 +194,11 @@ export function AppHeader() {
             <button
               type="button"
               onClick={() => setSettingsOpen(true)}
-              title="Nastavitve ID in podjetij"
+              title="Nastavitve AI, ID in podjetij"
               className="inline-flex h-8 items-center gap-1.5 rounded-md px-2 text-xs font-medium text-slate-600 transition-colors hover:bg-slate-100 hover:text-[#0F172A] dark:text-zinc-300 dark:hover:bg-zinc-900"
             >
               <Settings className="h-3.5 w-3.5" />
-              <span className="hidden lg:inline">Nastavitve</span>
+              <span className="hidden sm:inline">Nastavitve</span>
             </button>
 
             <ThemeToggle />
