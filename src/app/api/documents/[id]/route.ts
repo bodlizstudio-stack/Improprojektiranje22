@@ -26,6 +26,7 @@ import {
   isValidDocumentIdentifier,
   updateLocalDocument,
 } from "@/lib/storage/local-ledger";
+import { writeLocalServerSettings } from "@/lib/storage/local-settings";
 
 export const runtime = "nodejs";
 
@@ -273,6 +274,8 @@ export async function PATCH(
       { status: 404 }
     );
   }
+
+  await writeLocalServerSettings({ nextId: updated.nextId }).catch(() => {});
 
   return NextResponse.json({
     ok: true,

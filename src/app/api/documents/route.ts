@@ -23,6 +23,7 @@ import {
   listLocalDocuments,
   upsertLocalDocument,
 } from "@/lib/storage/local-ledger";
+import { writeLocalServerSettings } from "@/lib/storage/local-settings";
 
 export const runtime = "nodejs";
 
@@ -39,7 +40,7 @@ export async function GET(request: NextRequest) {
   if (isBrowserOnlyStorage()) {
     return NextResponse.json({
       documents: [],
-      nextId: 70001,
+      nextId: null,
       storageMode: "browser",
     });
   }
@@ -204,6 +205,8 @@ export async function POST(request: NextRequest) {
       localArchiveRelPath: savedLocalRelPath,
       fileSizeBytes: buffer.byteLength,
     });
+
+    await writeLocalServerSettings({ nextId }).catch(() => {});
 
     if (
       previousRecord?.localArchiveRelPath &&

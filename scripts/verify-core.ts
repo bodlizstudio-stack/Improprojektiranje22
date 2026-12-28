@@ -168,6 +168,23 @@ import {
   updateLocalDocument,
   upsertLocalDocument,
 } from "../src/lib/storage/local-ledger";
+import {
+  BROWSER_LEDGER_STORAGE_KEY,
+  clearBrowserTemporaryWorkspaceData,
+  LEGACY_FILENAME_RULE_STORAGE_KEY,
+  LEGACY_SETTINGS_STORAGE_KEY,
+  PERSISTENT_SETTINGS_STORAGE_KEY,
+  readBrowserLedger,
+  readPersistentSettings,
+  updatePersistentSettings,
+  writeBrowserLedger,
+  writePersistentSettings,
+  type StorageLike,
+} from "../src/lib/storage/browser-storage";
+import {
+  readLocalServerSettings,
+  writeLocalServerSettings,
+} from "../src/lib/storage/local-settings";
 
 async function run() {
   console.log("1. Preverjanje datumov in formatiranja zneskov...");
@@ -4353,6 +4370,170 @@ async function run() {
     else process.env.AI_PROVIDER = prevProvider34g;
     if (prevGeminiKey34g === undefined) delete process.env.GEMINI_API_KEY;
     else process.env.GEMINI_API_KEY = prevGeminiKey34g;
+  }
+
+  console.log("35. Preverjanje trajne shrambe nextId in nastavitev (inpro_persistent_settings_v1 + local settings.json)...");
+  const createMemoryStorage = (): StorageLike & { dump: () => Record<string, string> } => {
+    const map = new Map<string, string>();
+    return {
+      getItem: (key) => map.get(key) ?? null,
+      setItem: (key, value) => {
+        map.set(key, value);
+      },
+      removeItem: (key) => {
+        map.delete(key);
+      },
+      dump: () => Object.fromEntries(map.entries()),
+    };
+  };
+
+  // 35.a Migracija iz starejših ključev brez prepisovanja višjega nextId s 70001
+  const legacyStore = createMemoryStorage();
+  legacyStore.setItem(
+    LEGACY_SETTINGS_STORAGE_KEY,
+    JSON.stringify({
+      startingId: 70400,
+      companies: [
+        ...DEFAULT_COMPANIES,
+        { code: "8", name: "INPRO SERVIS D.O.O.", aliases: ["SERVIS"] },
+      ],
+      companiesMigrationVersion: 2,
+      geminiModel: "gemini-2.5-flash",
+      queueSpeed: "fast",
+    })
+  );
+  legacyStore.setItem(
+    LEGACY_FILENAME_RULE_STORAGE_KEY,
+    JSON.stringify({
+      mode: "custom",
+      prompt: "test pravilo",
+      template: "{ID}_{NASLOVNIK}",
+      caseStyle: "upper",
+      aiInstruction: "Kratek opis",
+      summary: "ID in naslovnik",
+    })
+  );
+  legacyStore.setItem(
+    BROWSER_LEDGER_STORAGE_KEY,
+    JSON.stringify({
+      version: 1,
+      nextId: 70615,
+      updatedAt: new Date().toISOString(),
+      documents: [],
+    })
+  );
+  const migrated35 = readPersistentSettings(legacyStore);
+  assert.equal(migrated35.migrated, true);
+  assert.equal(
+    migrated35.settings.nextId,
+    70615,
+    "Migracija mora ohraniti najvišji nextId (70615) in ga nikoli ne sme znižati na 70001"
+  );
+  assert.ok(
+    migrated35.settings.companies.some(
+      (c) => c.code === "8" && c.name === "INPRO SERVIS D.O.O."
+    )
+  );
+  assert.equal(migrated35.settings.geminiModel, "gemini-2.5-flash");
+  assert.equal(migrated35.settings.namingRule.template, "{ID}_{NASLOVNIK}");
+  assert.ok(
+    legacyStore.getItem(PERSISTENT_SETTINGS_STORAGE_KEY),
+    "Migracija mora ustvariti enoten trajni ključ inpro_persistent_settings_v1"
+  );
+
+  // 35.b Ročna nastavitev 70850 -> po 2 dokumentih je 70852 -> ostane 70852 po ponovnem branju, čiščenju in odjavi
+  const appStore = createMemoryStorage();
+  writePersistentSettings(
+    {
+      nextId: 70850,
+      companies: [
+        ...DEFAULT_COMPANIES,
+        { code: "9", name: "INPRO TEST D.O.O.", aliases: ["ITEST"] },
+      ],
+      geminiModel: "gemini-3.5-flash-lite",
+      queueSpeed: "auto",
+      namingRule: {
+        mode: "custom",
+        prompt: "custom",
+        template: "{ID}_{OPIS}",
+        caseStyle: "as_is",
+        aiInstruction: "",
+        summary: "Test",
+      },
+    },
+    appStore
+  );
+  const afterManualSave = readPersistentSettings(appStore);
+  assert.equal(afterManualSave.settings.nextId, 70850);
+  const alloc2 = allocateSequentialBulkIds(afterManualSave.settings.nextId, [], 2);
+  assert.deepEqual(alloc2.ids, [70850, 70851]);
+  assert.equal(alloc2.nextIdAfter, 70852);
+  updatePersistentSettings({ nextId: alloc2.nextIdAfter }, appStore);
+
+  // Zapis in čiščenje začasnega ledgerja v brskalniku
+  writeBrowserLedger([], 70852, appStore);
+  assert.equal(readBrowserLedger(appStore).nextId, 70852);
+
+  // Simulacija odjave (izbriše samo začasni ledger, NE briše inpro_persistent_settings_v1!)
+  await clearBrowserTemporaryWorkspaceData(appStore);
+  assert.equal(
+    appStore.getItem(BROWSER_LEDGER_STORAGE_KEY),
+    null,
+    "Odjava mora počistiti začasni seznam dokumentov"
+  );
+  const afterLogout = readPersistentSettings(appStore);
+  assert.equal(
+    afterLogout.settings.nextId,
+    70852,
+    "Po odjavi mora nextId ostati 70852 (ne 70001)"
+  );
+  assert.ok(
+    afterLogout.settings.companies.some(
+      (c) => c.code === "9" && c.name === "INPRO TEST D.O.O."
+    ),
+    "Po odjavi morajo dodana podjetja ostati shranjena"
+  );
+  assert.equal(afterLogout.settings.namingRule.template, "{ID}_{OPIS}");
+
+  // 35.c Lokalni način (./data/settings.json + ./data/evidenca.json): ohranitev nextId po archiveAndClearLocalLedger
+  const tmpDir35 = await fs.mkdtemp(path.join(os.tmpdir(), "inpro22-settings-35-"));
+  const tmpSettings35 = path.join(tmpDir35, "settings.json");
+  const tmpLedger35 = path.join(tmpDir35, "evidenca.json");
+  const tmpBackups35 = path.join(tmpDir35, "varnostne_kopije");
+  try {
+    await writeLocalServerSettings(
+      {
+        nextId: 70852,
+        companies: [
+          ...DEFAULT_COMPANIES,
+          { code: "9", name: "INPRO TEST D.O.O.", aliases: ["ITEST"] },
+        ],
+        geminiModel: "gemini-2.5-flash",
+      },
+      tmpSettings35,
+      tmpLedger35
+    );
+    const readBackSrv = await readLocalServerSettings(tmpSettings35, tmpLedger35);
+    assert.equal(readBackSrv.exists, true);
+    assert.equal(readBackSrv.settings.nextId, 70852);
+    assert.equal((await readLedger(tmpLedger35)).nextId, 70852);
+
+    const clearedSrv = await archiveAndClearLocalLedger(
+      tmpLedger35,
+      tmpBackups35,
+      readBackSrv.settings.nextId
+    );
+    assert.equal(
+      clearedSrv.nextId,
+      70852,
+      "Po čiščenju prazne lokalne tabele mora nextId ostati 70852"
+    );
+    assert.equal((await readLedger(tmpLedger35)).nextId, 70852);
+    const afterClearSrv = await readLocalServerSettings(tmpSettings35, tmpLedger35);
+    assert.equal(afterClearSrv.settings.nextId, 70852);
+    assert.equal(afterClearSrv.settings.geminiModel, "gemini-2.5-flash");
+  } finally {
+    await fs.rm(tmpDir35, { recursive: true, force: true }).catch(() => {});
   }
 
   console.log("VSI TESTI OSNOVNE LOGIKE SO USPEŠNO OPRAVLJENI!");

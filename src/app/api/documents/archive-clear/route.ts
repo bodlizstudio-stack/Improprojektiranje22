@@ -6,6 +6,10 @@ import {
 } from "@/lib/security/session";
 import { checkRateLimit, getClientIp } from "@/lib/security/rate-limit";
 import { archiveAndClearLocalLedger } from "@/lib/storage/local-ledger";
+import {
+  readLocalServerSettings,
+  writeLocalServerSettings,
+} from "@/lib/storage/local-settings";
 
 export const runtime = "nodejs";
 
@@ -47,7 +51,13 @@ export async function POST(request: NextRequest) {
   }
 
   try {
-    const result = await archiveAndClearLocalLedger();
+    const { settings } = await readLocalServerSettings();
+    const result = await archiveAndClearLocalLedger(
+      undefined,
+      undefined,
+      settings.nextId
+    );
+    await writeLocalServerSettings({ nextId: result.nextId }).catch(() => {});
     return NextResponse.json({
       ok: true,
       clearedCount: result.clearedCount,

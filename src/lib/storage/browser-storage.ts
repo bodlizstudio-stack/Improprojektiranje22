@@ -1,9 +1,41 @@
-import type { DocumentMetadata } from "@/lib/schemas/document";
+import {
+  DEFAULT_GEMINI_MODEL,
+  DEFAULT_QUEUE_SPEED,
+  isAllowedGeminiModel,
+  type AllowedGeminiModel,
+  type QueueSpeedMode,
+} from "@/lib/ai/types";
+import {
+  DEFAULT_COMPANIES,
+  DEFAULT_FILENAME_RULE,
+  FilenameRuleConfigSchema,
+  migrateCompaniesRegistry,
+  sanitizeCompaniesRegistry,
+  type CompanyOption,
+  type DocumentMetadata,
+  type FilenameRuleConfig,
+} from "@/lib/schemas/document";
+import { migrateWorkspaceQueueSpeed } from "@/lib/workspace-helpers";
 
+export const PERSISTENT_SETTINGS_STORAGE_KEY = "inpro_persistent_settings_v1";
+export const LEGACY_SETTINGS_STORAGE_KEY = "inpro22_workspace_settings_v1";
+export const LEGACY_FILENAME_RULE_STORAGE_KEY = "inpro22_filename_rule_v1";
 export const BROWSER_LEDGER_STORAGE_KEY = "inpro22_browser_ledger_v1";
 export const BROWSER_FILES_DB_NAME = "inpro22_browser_files_v1";
 export const BROWSER_FILES_STORE_NAME = "files";
 export const DEFAULT_STARTING_ID = 70001;
+
+export type StorageLike = Pick<Storage, "getItem" | "setItem" | "removeItem">;
+
+export interface PersistentWorkspaceSettings {
+  version: 1;
+  nextId: number;
+  companies: CompanyOption[];
+  geminiModel: AllowedGeminiModel;
+  queueSpeed: QueueSpeedMode;
+  namingRule: FilenameRuleConfig;
+  updatedAt: string;
+}
 
 export interface BrowserLedgerRecord {
   id: string;
@@ -29,6 +61,291 @@ export interface StoredBrowserFile {
   bytes: Uint8Array;
 }
 
+function resolveStorage(storage?: StorageLike | null): StorageLike | null {
+  if (storage !== undefined) return storage;
+  if (typeof window === "undefined") return null;
+  try {
+    return window.localStorage;
+  } catch {
+    return null;
+  }
+}
+
+export function createDefaultPersistentSettings(): PersistentWorkspaceSettings {
+  return {
+    version: 1,
+    nextId: DEFAULT_STARTING_ID,
+    companies: DEFAULT_COMPANIES.map((c) => ({
+      code: c.code,
+      name: c.name,
+      aliases: [...c.aliases],
+    })),
+    geminiModel: DEFAULT_GEMINI_MODEL,
+    queueSpeed: DEFAULT_QUEUE_SPEED,
+    namingRule: { ...DEFAULT_FILENAME_RULE },
+    updatedAt: new Date().toISOString(),
+  };
+}
+
+function normalizePositiveInt(value: unknown): number | null {
+  if (typeof value === "number" && Number.isInteger(value) && value >= 1) {
+    return value;
+  }
+  return null;
+}
+
+function normalizeQueueSpeed(value: unknown): QueueSpeedMode {
+  if (value === "auto" || value === "fast" || value === "free_safe") {
+    return value;
+  }
+  return DEFAULT_QUEUE_SPEED;
+}
+
+function normalizePersistentSettings(
+  raw: Partial<PersistentWorkspaceSettings> | null | undefined,
+  fallback?: PersistentWorkspaceSettings
+): PersistentWorkspaceSettings {
+  const base = fallback ?? createDefaultPersistentSettings();
+  const nextId = normalizePositiveInt(raw?.nextId) ?? base.nextId;
+  const companies =
+    Array.isArray(raw?.companies) && raw.companies.length > 0
+      ? sanitizeCompaniesRegistry(raw.companies)
+      : base.companies;
+  const geminiModel =
+    typeof raw?.geminiModel === "string" &&
+    isAllowedGeminiModel(raw.geminiModel)
+      ? raw.geminiModel
+      : base.geminiModel;
+  const queueSpeed =
+    raw?.queueSpeed !== undefined
+      ? normalizeQueueSpeed(raw.queueSpeed)
+      : base.queueSpeed;
+  let namingRule = base.namingRule;
+  if (raw?.namingRule) {
+    const parsedRule = FilenameRuleConfigSchema.safeParse(raw.namingRule);
+    if (parsedRule.success) {
+      namingRule = parsedRule.data;
+    }
+  }
+  return {
+    version: 1,
+    nextId,
+    companies,
+    geminiModel,
+    queueSpeed,
+    namingRule,
+    updatedAt:
+      typeof raw?.updatedAt === "string" && raw.updatedAt
+        ? raw.updatedAt
+        : new Date().toISOString(),
+  };
+}
+
+/**
+ * Prebere enotni trajni ključ `inpro_persistent_settings_v1`.
+ * Če še ne obstaja, enkrat varno migrira podatke iz starejših ključev
+ * (`inpro22_workspace_settings_v1`, `inpro22_filename_rule_v1`, `inpro22_browser_ledger_v1`)
+ * in pri tem NIKOLI ne prepiše višjega `nextId` z `70001`.
+ */
+export function readPersistentSettings(
+  storage?: StorageLike | null
+): { settings: PersistentWorkspaceSettings; foundInStorage: boolean; migrated: boolean } {
+  const store = resolveStorage(storage);
+  if (!store) {
+    return {
+      settings: createDefaultPersistentSettings(),
+      foundInStorage: false,
+      migrated: false,
+    };
+  }
+
+  try {
+    const rawPrimary = store.getItem(PERSISTENT_SETTINGS_STORAGE_KEY);
+    if (rawPrimary) {
+      const parsed = JSON.parse(
+        rawPrimary
+      ) as Partial<PersistentWorkspaceSettings>;
+      return {
+        settings: normalizePersistentSettings(parsed),
+        foundInStorage: true,
+        migrated: false,
+      };
+    }
+  } catch {
+    // Poskusi varno migracijo iz starejših ključev spodaj
+  }
+
+  // Migracija iz starejših ključev (enkratna, samo ko nov ključ še ne obstaja)
+  const defaults = createDefaultPersistentSettings();
+  let hasLegacyData = false;
+  let migratedNextId: number | null = null;
+  let migratedCompanies: CompanyOption[] = defaults.companies;
+  let migratedModel: AllowedGeminiModel = defaults.geminiModel;
+  let migratedSpeed: QueueSpeedMode = defaults.queueSpeed;
+  let migratedRule: FilenameRuleConfig = defaults.namingRule;
+
+  try {
+    const rawLegacySettings = store.getItem(LEGACY_SETTINGS_STORAGE_KEY);
+    if (rawLegacySettings) {
+      hasLegacyData = true;
+      const parsed = JSON.parse(rawLegacySettings) as {
+        startingId?: unknown;
+        nextId?: unknown;
+        companies?: CompanyOption[];
+        companiesMigrationVersion?: number;
+        geminiModel?: unknown;
+        queueSpeed?: unknown;
+        queueSpeedMigrationVersion?: unknown;
+      };
+      const legacyId =
+        normalizePositiveInt(parsed.nextId) ??
+        normalizePositiveInt(parsed.startingId);
+      if (legacyId !== null) {
+        migratedNextId =
+          migratedNextId === null ? legacyId : Math.max(migratedNextId, legacyId);
+      }
+      if (Array.isArray(parsed.companies) && parsed.companies.length > 0) {
+        migratedCompanies =
+          parsed.companiesMigrationVersion === 2
+            ? sanitizeCompaniesRegistry(parsed.companies)
+            : migrateCompaniesRegistry(parsed.companies).companies;
+      }
+      if (
+        typeof parsed.geminiModel === "string" &&
+        isAllowedGeminiModel(parsed.geminiModel)
+      ) {
+        migratedModel = parsed.geminiModel;
+      }
+      migratedSpeed = migrateWorkspaceQueueSpeed(parsed).queueSpeed;
+    }
+  } catch {
+    // Prezri poškodovan stari ključ
+  }
+
+  try {
+    const rawLegacyRule = store.getItem(LEGACY_FILENAME_RULE_STORAGE_KEY);
+    if (rawLegacyRule) {
+      const parsedRule = FilenameRuleConfigSchema.safeParse(
+        JSON.parse(rawLegacyRule)
+      );
+      if (parsedRule.success) {
+        hasLegacyData = true;
+        migratedRule = parsedRule.data;
+      }
+    }
+  } catch {
+    // Prezri poškodovan stari ključ pravila
+  }
+
+  try {
+    const rawLedger = store.getItem(BROWSER_LEDGER_STORAGE_KEY);
+    if (rawLedger) {
+      hasLegacyData = true;
+      const parsedLedger = JSON.parse(rawLedger) as Partial<BrowserLedgerState>;
+      const ledgerNextId = normalizePositiveInt(parsedLedger.nextId);
+      if (ledgerNextId !== null) {
+        migratedNextId =
+          migratedNextId === null
+            ? ledgerNextId
+            : Math.max(migratedNextId, ledgerNextId);
+      }
+      if (Array.isArray(parsedLedger.documents)) {
+        const maxDocId = parsedLedger.documents.reduce(
+          (max, doc) =>
+            doc && typeof doc.docId === "number" && Number.isInteger(doc.docId)
+              ? Math.max(max, doc.docId)
+              : max,
+          0
+        );
+        if (maxDocId >= 1) {
+          migratedNextId =
+            migratedNextId === null
+              ? maxDocId + 1
+              : Math.max(migratedNextId, maxDocId + 1);
+        }
+      }
+    }
+  } catch {
+    // Prezri poškodovan ledger
+  }
+
+  const resolvedSettings: PersistentWorkspaceSettings = {
+    version: 1,
+    nextId: migratedNextId ?? DEFAULT_STARTING_ID,
+    companies: migratedCompanies,
+    geminiModel: migratedModel,
+    queueSpeed: migratedSpeed,
+    namingRule: migratedRule,
+    updatedAt: new Date().toISOString(),
+  };
+
+  if (hasLegacyData) {
+    try {
+      store.setItem(
+        PERSISTENT_SETTINGS_STORAGE_KEY,
+        JSON.stringify(resolvedSettings)
+      );
+    } catch {
+      // Prezri napako shrambe
+    }
+  }
+
+  return {
+    settings: resolvedSettings,
+    foundInStorage: hasLegacyData,
+    migrated: hasLegacyData,
+  };
+}
+
+export function writePersistentSettings(
+  input: Omit<PersistentWorkspaceSettings, "version" | "updatedAt"> & {
+    updatedAt?: string;
+  },
+  storage?: StorageLike | null
+): PersistentWorkspaceSettings {
+  const normalized = normalizePersistentSettings({
+    ...input,
+    version: 1,
+    updatedAt: input.updatedAt ?? new Date().toISOString(),
+  });
+  const store = resolveStorage(storage);
+  if (store) {
+    try {
+      store.setItem(
+        PERSISTENT_SETTINGS_STORAGE_KEY,
+        JSON.stringify(normalized)
+      );
+    } catch {
+      // Prezri napako shrambe
+    }
+  }
+  return normalized;
+}
+
+export function updatePersistentSettings(
+  patch: Partial<Omit<PersistentWorkspaceSettings, "version" | "updatedAt">>,
+  storage?: StorageLike | null
+): PersistentWorkspaceSettings {
+  const current = readPersistentSettings(storage).settings;
+  const merged = normalizePersistentSettings(
+    {
+      ...current,
+      ...patch,
+      updatedAt: new Date().toISOString(),
+    },
+    current
+  );
+  const store = resolveStorage(storage);
+  if (store) {
+    try {
+      store.setItem(PERSISTENT_SETTINGS_STORAGE_KEY, JSON.stringify(merged));
+    } catch {
+      // Prezri napako shrambe
+    }
+  }
+  return merged;
+}
+
 function createEmptyBrowserLedger(): BrowserLedgerState {
   return {
     version: 1,
@@ -42,23 +359,30 @@ function computeNextId(
   documents: BrowserLedgerRecord[],
   candidateNextId?: number
 ): number {
+  const hasCandidate =
+    typeof candidateNextId === "number" &&
+    Number.isInteger(candidateNextId) &&
+    candidateNextId >= 1;
+  const candidate = hasCandidate ? candidateNextId : DEFAULT_STARTING_ID;
+  if (documents.length === 0) {
+    return candidate;
+  }
   const maxDocId = documents.reduce(
     (max, doc) => (Number.isInteger(doc.docId) ? Math.max(max, doc.docId) : max),
-    DEFAULT_STARTING_ID - 1
+    0
   );
-  const candidate =
-    typeof candidateNextId === "number" && Number.isInteger(candidateNextId)
-      ? candidateNextId
-      : DEFAULT_STARTING_ID;
-  return Math.max(DEFAULT_STARTING_ID, candidate, maxDocId + 1);
+  return Math.max(candidate, maxDocId + 1);
 }
 
-export function readBrowserLedger(): BrowserLedgerState {
-  if (typeof window === "undefined") {
+export function readBrowserLedger(
+  storage?: StorageLike | null
+): BrowserLedgerState {
+  const store = resolveStorage(storage);
+  if (!store) {
     return createEmptyBrowserLedger();
   }
   try {
-    const raw = window.localStorage.getItem(BROWSER_LEDGER_STORAGE_KEY);
+    const raw = store.getItem(BROWSER_LEDGER_STORAGE_KEY);
     if (!raw) {
       return createEmptyBrowserLedger();
     }
@@ -88,7 +412,8 @@ export function readBrowserLedger(): BrowserLedgerState {
 
 export function writeBrowserLedger(
   documents: BrowserLedgerRecord[],
-  nextId: number
+  nextId: number,
+  storage?: StorageLike | null
 ): BrowserLedgerState {
   const sorted = [...documents].sort((a, b) => a.docId - b.docId);
   const normalized: BrowserLedgerState = {
@@ -97,12 +422,10 @@ export function writeBrowserLedger(
     updatedAt: new Date().toISOString(),
     documents: sorted,
   };
-  if (typeof window !== "undefined") {
+  const store = resolveStorage(storage);
+  if (store) {
     try {
-      window.localStorage.setItem(
-        BROWSER_LEDGER_STORAGE_KEY,
-        JSON.stringify(normalized)
-      );
+      store.setItem(BROWSER_LEDGER_STORAGE_KEY, JSON.stringify(normalized));
     } catch {
       // Prezri napako lokalne shrambe (npr. zasebni način ali polna kvota)
     }
@@ -110,13 +433,26 @@ export function writeBrowserLedger(
   return normalized;
 }
 
-export function clearBrowserLedger(): void {
-  if (typeof window === "undefined") return;
+export function clearBrowserLedger(storage?: StorageLike | null): void {
+  const store = resolveStorage(storage);
+  if (!store) return;
   try {
-    window.localStorage.removeItem(BROWSER_LEDGER_STORAGE_KEY);
+    store.removeItem(BROWSER_LEDGER_STORAGE_KEY);
   } catch {
     // Prezri napako brisanja lokalne shrambe
   }
+}
+
+/**
+ * Ob odjavi iz spletnega načina počisti izključno začasni seznam dokumentov
+ * in binarne datoteke v IndexedDB. Trajnih nastavitev (`inpro_persistent_settings_v1`)
+ * NIKOLI ne briše.
+ */
+export async function clearBrowserTemporaryWorkspaceData(
+  storage?: StorageLike | null
+): Promise<void> {
+  clearBrowserLedger(storage);
+  await clearAllBrowserFileBytes();
 }
 
 let cachedDbPromise: Promise<IDBDatabase | null> | null = null;

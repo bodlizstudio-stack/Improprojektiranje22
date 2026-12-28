@@ -79,15 +79,65 @@ function computeNextId(
   documents: LocalDocumentRecord[],
   currentNextId?: number
 ): number {
+  const hasCandidate =
+    typeof currentNextId === "number" &&
+    Number.isInteger(currentNextId) &&
+    currentNextId >= 1;
+  const candidate = hasCandidate ? currentNextId : DEFAULT_STARTING_ID;
+  if (documents.length === 0) {
+    return candidate;
+  }
   const maxDocId = documents.reduce(
     (max, doc) => (Number.isInteger(doc.docId) ? Math.max(max, doc.docId) : max),
-    DEFAULT_STARTING_ID - 1
+    0
   );
-  const candidate =
-    typeof currentNextId === "number" && Number.isInteger(currentNextId)
-      ? currentNextId
-      : DEFAULT_STARTING_ID;
-  return Math.max(DEFAULT_STARTING_ID, candidate, maxDocId + 1);
+  return Math.max(candidate, maxDocId + 1);
+}
+
+/**
+ * Atomsko posodobi ročno nastavljeni `nextId` v lokalni evidenci (`./data/evidenca.json`),
+ * ne da bi spreminjal obstoječe dokumente.
+ */
+export async function setLocalLedgerNextId(
+  nextId: number,
+  customPath?: string
+): Promise<number> {
+  if (!Number.isInteger(nextId) || nextId < 1) {
+    const ledger = await readLedger(customPath);
+    return ledger.nextId;
+  }
+  return withLedgerLock(async () => {
+    const ledger = await readLedger(customPath);
+    const updated: LocalLedgerFile = {
+      ...ledger,
+      nextId,
+      updatedAt: new Date().toISOString(),
+    };
+    const filePath = getLedgerFilePath(customPath);
+    const dir = path.dirname(filePath);
+    await fs.mkdir(dir, { recursive: true });
+    const tmpPath = path.join(
+      dir,
+      `.evidenca.${process.pid}.${crypto.randomUUID()}.tmp`
+    );
+    await fs.writeFile(tmpPath, JSON.stringify(updated, null, 2), "utf8");
+    try {
+      await fs.rename(tmpPath, filePath);
+    } catch (renameErr) {
+      const code =
+        renameErr && typeof renameErr === "object" && "code" in renameErr
+          ? String((renameErr as { code?: unknown }).code)
+          : "";
+      if (code === "EPERM" || code === "EEXIST") {
+        await fs.copyFile(tmpPath, filePath);
+        await fs.unlink(tmpPath).catch(() => {});
+      } else {
+        await fs.unlink(tmpPath).catch(() => {});
+        throw renameErr;
+      }
+    }
+    return updated.nextId;
+  });
 }
 
 export async function readLedger(
@@ -418,7 +468,8 @@ export interface ArchiveAndClearResult {
  */
 export async function archiveAndClearLocalLedger(
   customPath?: string,
-  customBackupDir?: string
+  customBackupDir?: string,
+  minNextId?: number
 ): Promise<ArchiveAndClearResult> {
   return withLedgerLock(async () => {
     const filePath = getLedgerFilePath(customPath);
@@ -428,7 +479,11 @@ export async function archiveAndClearLocalLedger(
       : path.join(dataDir, "varnostne_kopije");
 
     const ledger = await readLedger(customPath);
-    const preservedNextId = computeNextId(ledger.documents, ledger.nextId);
+    const baseNextId = computeNextId(ledger.documents, ledger.nextId);
+    const preservedNextId =
+      typeof minNextId === "number" && Number.isInteger(minNextId) && minNextId >= 1
+        ? Math.max(baseNextId, minNextId)
+        : baseNextId;
     const clearedCount = ledger.documents.length;
 
     await fs.mkdir(backupDir, { recursive: true });

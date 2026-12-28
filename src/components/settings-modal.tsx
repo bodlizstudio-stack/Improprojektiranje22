@@ -99,6 +99,7 @@ export function SettingsModal({
 }) {
   const { showToast } = useToast();
   const {
+    documents,
     startingId,
     nextId,
     companies,
@@ -115,9 +116,14 @@ export function SettingsModal({
     resetFilenameRule,
   } = useDocumentStore();
 
+  const unconfirmedDeskCount = documents.filter(
+    (doc) => doc.status !== "confirmed"
+  ).length;
+
   const [draftNextId, setDraftNextId] = useState<string>(
     String(nextId || startingId)
   );
+  const [renumberUnconfirmed, setRenumberUnconfirmed] = useState(false);
   const [draftCompanies, setDraftCompanies] =
     useState<CompanyOption[]>(companies);
   const [draftGeminiModel, setDraftGeminiModel] =
@@ -141,7 +147,8 @@ export function SettingsModal({
 
   useEffect(() => {
     if (open && !wasOpenRef.current) {
-      setDraftNextId(String(nextId || startingId));
+      setDraftNextId(String(nextId));
+      setRenumberUnconfirmed(false);
       setDraftCompanies(companies);
       setDraftGeminiModel(geminiModel);
       setDraftQueueSpeed(queueSpeed);
@@ -152,7 +159,7 @@ export function SettingsModal({
       setError(null);
     }
     wasOpenRef.current = open;
-  }, [open, nextId, startingId, companies, geminiModel, queueSpeed]);
+  }, [open, nextId, companies, geminiModel, queueSpeed]);
 
   useEffect(() => {
     if (!open) return;
@@ -452,15 +459,16 @@ export function SettingsModal({
     }
 
     setDraftCompanies(finalCompanies);
-    updateSettings({
+    const savedNextId = updateSettings({
       startingId: parsedId,
       companies: finalCompanies,
       geminiModel: draftGeminiModel,
       queueSpeed: draftQueueSpeed,
+      renumberUnconfirmed,
     });
     showToast({
-      title: "Nastavitve so shranjene",
-      description: `Naslednji ID: ${parsedId} · Model: ${draftGeminiModel}`,
+      title: `Nastavitve shranjene · Naslednji ID: ${savedNextId}`,
+      description: `Model: ${draftGeminiModel}`,
       tone: "success",
     });
     onClose();
@@ -569,7 +577,7 @@ export function SettingsModal({
                 htmlFor="starting-id"
                 className="block text-xs font-medium text-slate-700 dark:text-zinc-300"
               >
-                Začetni / naslednji ID dokumenta (privzeto 70001)
+                Začetna / naslednja številka ID (privzeto 70001)
               </label>
               <div className="flex flex-wrap items-center gap-3">
                 <input
@@ -581,9 +589,29 @@ export function SettingsModal({
                   className="w-44 rounded-lg border border-slate-200 bg-[#F8FAFC] px-3 py-2 font-mono text-sm text-[#0F172A] focus:border-[#0F766E] focus:outline-none dark:border-[#27272A] dark:bg-[#09090B] dark:text-[#FAFAFA] dark:focus:border-[#14B8A6]"
                 />
                 <span className="text-[11px] text-slate-500 dark:text-zinc-400">
-                  Uporabi se takoj pri naslednjih naloženih dokumentih.
+                  Trajno shranjeno (se ne ponastavi po odjavi ali čiščenju tabele).
                 </span>
               </div>
+              {unconfirmedDeskCount > 0 && (
+                <div className="space-y-1.5 rounded-lg border border-amber-200/80 bg-amber-50/60 px-3 py-2 text-[11px] text-amber-900 dark:border-amber-800/50 dark:bg-amber-950/30 dark:text-amber-200">
+                  <p>
+                    Na Delovni mizi je trenutno{" "}
+                    <strong className="font-mono">{unconfirmedDeskCount}</strong>{" "}
+                    nepotrjenih dokumentov. Nova številka ID velja za vse naslednje naložene dokumente.
+                  </p>
+                  <label className="flex cursor-pointer items-center gap-2 font-medium">
+                    <input
+                      type="checkbox"
+                      checked={renumberUnconfirmed}
+                      onChange={(e) => setRenumberUnconfirmed(e.target.checked)}
+                      className="h-3.5 w-3.5 rounded border-amber-400 text-[#0F766E] focus:ring-[#0F766E]"
+                    />
+                    <span>
+                      Preštevilči tudi obstoječe nepotrjene dokumente od te številke naprej (potrjeni ostanejo nespremenjeni)
+                    </span>
+                  </label>
+                </div>
+              )}
               <ExcelLinkBar
                 variant="compact"
                 onImported={(importedNextId) =>

@@ -71,15 +71,17 @@ import { ZipLimitError } from "@/lib/security/zip-guard";
 import { MAX_XLSX_SIZE_BYTES } from "@/lib/security/xlsx-validator";
 import type { AuthMode, StorageMode } from "@/lib/runtime-mode";
 import {
-  clearAllBrowserFileBytes,
-  clearBrowserLedger,
+  clearBrowserTemporaryWorkspaceData,
   deleteBrowserFileBytes,
   getBrowserFileBytes,
   readBrowserLedger,
+  readPersistentSettings,
   saveBrowserFileBytes,
   saveBrowserFilesBatch,
   writeBrowserLedger,
+  writePersistentSettings,
   type BrowserLedgerRecord,
+  type PersistentWorkspaceSettings,
 } from "@/lib/storage/browser-storage";
 import {
   buildRenamedZipArchive,
@@ -209,6 +211,7 @@ interface SettingsState {
   queueSpeed: QueueSpeedMode;
   queueSpeedMigrationVersion?: number;
   companiesMigrationVersion?: number;
+  renumberUnconfirmed?: boolean;
 }
 
 const SETTINGS_STORAGE_KEY = "inpro22_workspace_settings_v1";
@@ -330,7 +333,7 @@ interface DocumentStoreContextValue {
   clearAllDocuments: () => void;
   clearBrowserWorkspaceOnLogout: () => Promise<void>;
   archiveClearLedger: () => Promise<ArchiveClearResponse>;
-  updateSettings: (next: SettingsState) => void;
+  updateSettings: (next: SettingsState) => number;
   updateCompaniesRegistry: (nextCompanies: CompanyOption[]) => void;
   importWorkspaceBackup: (payload: {
     startingId?: number;
@@ -531,6 +534,38 @@ export function DocumentStoreProvider({
   const filenameRuleRef = useRef<FilenameRuleConfig>(DEFAULT_FILENAME_RULE);
   const storageModeRef = useRef<StorageMode>("local");
   const maxUploadMbRef = useRef<number>(MAX_PDF_SIZE_MB);
+  const hasHydratedSettingsRef = useRef<boolean>(false);
+
+  const persistSettingsSnapshot = useCallback(
+    (
+      patch?: Partial<
+        Omit<PersistentWorkspaceSettings, "version" | "updatedAt">
+      >,
+      options?: { syncServer?: boolean }
+    ): PersistentWorkspaceSettings | null => {
+      if (!hasHydratedSettingsRef.current) return null;
+      const merged = {
+        nextId: patch?.nextId ?? nextIdRef.current,
+        companies: patch?.companies ?? companiesRef.current,
+        geminiModel: patch?.geminiModel ?? geminiModelRef.current,
+        queueSpeed: patch?.queueSpeed ?? queueSpeedRef.current,
+        namingRule: patch?.namingRule ?? filenameRuleRef.current,
+      };
+      const saved = writePersistentSettings(merged);
+      if (
+        options?.syncServer !== false &&
+        storageModeRef.current === "local"
+      ) {
+        void fetch("/api/settings", {
+          method: "PUT",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(merged),
+        }).catch(() => {});
+      }
+      return saved;
+    },
+    []
+  );
 
   useEffect(() => {
     companiesRef.current = companies;
@@ -562,110 +597,37 @@ export function DocumentStoreProvider({
 
   useEffect(() => {
     let hasSavedGeminiModel = false;
-    try {
-      const saved = localStorage.getItem(SETTINGS_STORAGE_KEY);
-      if (saved) {
-        const parsed = JSON.parse(saved) as Partial<SettingsState>;
-        if (
-          typeof parsed.startingId === "number" &&
-          Number.isInteger(parsed.startingId) &&
-          parsed.startingId >= 1
-        ) {
-          setStartingId(parsed.startingId);
-          setNextId(parsed.startingId);
-          nextIdRef.current = parsed.startingId;
-        }
-        let nextCompanies = companiesRef.current;
-        let companiesMigrated = false;
-        let needsCompaniesVersionSave = false;
-        if (Array.isArray(parsed.companies) && parsed.companies.length > 0) {
-          if (parsed.companiesMigrationVersion === COMPANIES_MIGRATION_VERSION) {
-            const sanitizedCompanies = sanitizeCompaniesRegistry(parsed.companies);
-            nextCompanies = sanitizedCompanies;
-            setCompanies(sanitizedCompanies);
-            companiesRef.current = sanitizedCompanies;
-          } else {
-            const { companies: migratedCompanies, migrated } =
-              migrateCompaniesRegistry(parsed.companies);
-            nextCompanies = migratedCompanies;
-            companiesMigrated = migrated;
-            needsCompaniesVersionSave = true;
-            setCompanies(migratedCompanies);
-            companiesRef.current = migratedCompanies;
-          }
-        }
-        if (
-          typeof parsed.geminiModel === "string" &&
-          isAllowedGeminiModel(parsed.geminiModel)
-        ) {
-          hasSavedGeminiModel = true;
-          setGeminiModel(parsed.geminiModel);
-          geminiModelRef.current = parsed.geminiModel;
-        }
-        const { queueSpeed: resolvedSpeed, migrated: speedMigrated } =
-          migrateWorkspaceQueueSpeed(parsed);
-        setQueueSpeed(resolvedSpeed);
-        queueSpeedRef.current = resolvedSpeed;
-        if (companiesMigrated) {
-          setAllDocuments((prev) =>
-            prev.map((doc) => {
-              const remapped = remapLegacyCompanyAssignment(
-                doc.metadata.podjetje,
-                doc.metadata.sifraPodjetja,
-                nextCompanies
-              );
-              if (
-                remapped.podjetje === doc.metadata.podjetje &&
-                remapped.sifraPodjetja === doc.metadata.sifraPodjetja
-              ) {
-                return doc;
-              }
-              return {
-                ...doc,
-                metadata: {
-                  ...doc.metadata,
-                  podjetje: remapped.podjetje,
-                  sifraPodjetja: remapped.sifraPodjetja,
-                },
-              };
-            })
-          );
-        }
-        if (companiesMigrated || speedMigrated || needsCompaniesVersionSave) {
-          try {
-            localStorage.setItem(
-              SETTINGS_STORAGE_KEY,
-              JSON.stringify({
-                ...parsed,
-                companies: nextCompanies,
-                queueSpeed: resolvedSpeed,
-                queueSpeedMigrationVersion: QUEUE_SPEED_MIGRATION_VERSION,
-                companiesMigrationVersion: COMPANIES_MIGRATION_VERSION,
-              })
-            );
-          } catch {
-            // Ignore storage write errors
-          }
-        }
-      }
-    } catch {
-      // Neupoštevanje pokvarjenega lokalnega shranjevanja
+    const {
+      settings: hydratedSettings,
+      foundInStorage,
+    } = readPersistentSettings();
+
+    // Najprej sinhrono napolni vse ref-e in React state iz trajnega ključa `inpro_persistent_settings_v1`
+    nextIdRef.current = hydratedSettings.nextId;
+    persistedNextIdRef.current = hydratedSettings.nextId;
+    setStartingId(hydratedSettings.nextId);
+    setNextId(hydratedSettings.nextId);
+
+    companiesRef.current = hydratedSettings.companies;
+    setCompanies(hydratedSettings.companies);
+
+    geminiModelRef.current = hydratedSettings.geminiModel;
+    setGeminiModel(hydratedSettings.geminiModel);
+    if (foundInStorage) {
+      hasSavedGeminiModel = true;
     }
 
-    try {
-      const savedRule = localStorage.getItem(FILENAME_RULE_STORAGE_KEY);
-      if (savedRule) {
-        const parsedRule = FilenameRuleConfigSchema.safeParse(
-          JSON.parse(savedRule)
-        );
-        if (parsedRule.success) {
-          setFilenameRule(parsedRule.data);
-          filenameRuleRef.current = parsedRule.data;
-        }
-      }
-    } catch {
-      // Neupoštevanje pokvarjenega lokalnega shranjevanja pravila
-    }
+    queueSpeedRef.current = hydratedSettings.queueSpeed;
+    setQueueSpeed(hydratedSettings.queueSpeed);
+    adaptiveDelayMsRef.current =
+      QUEUE_DELAY_BY_SPEED[hydratedSettings.queueSpeed] ??
+      QUEUE_DELAY_BY_SPEED.auto;
+
+    filenameRuleRef.current = hydratedSettings.namingRule;
+    setFilenameRule(hydratedSettings.namingRule);
+
+    // Šele zdaj je dovoljeno pisanje v `localStorage` (nikoli ne zapiši začetnega `70001` pred branjem!)
+    hasHydratedSettingsRef.current = true;
 
     let cancelled = false;
 
@@ -704,100 +666,188 @@ export function DocumentStoreProvider({
       .catch(() => {});
 
     const hydrateLocalModeDocuments = () => {
-      fetch("/api/documents")
-        .then((res) => (res.ok ? res.json() : null))
-        .then((data) => {
-          if (cancelled || !data || !Array.isArray(data.documents)) return;
-          const hydrated: WorkspaceDocument[] = (
-            data.documents as Array<{
-              id: string;
-              docId: number;
-              datumA: string;
-              datumPrejema: string;
-              datumDokumenta?: string;
-              mesecObracuna: string;
-              vrstaDokumenta: DocumentMetadata["vrstaDokumenta"];
-              podjetje: string;
-              sifraPodjetja: string;
-              stInterneFakture: string;
-              stDobaviteljeveFakture: string;
-              naslovnik: string;
-              vrstaStoritve: string;
-              neto: number | null;
-              ddv: number | null;
-              bruto: number | null;
-              valuta?: DocumentMetadata["valuta"];
-              placano: DocumentMetadata["placano"];
-              zalozenaSredstva: DocumentMetadata["zalozenaSredstva"];
-              vkljuciVTerminskiPlan?: boolean;
-              imeDatotekePoMeri?: string;
-              originalFileName: string;
-              fileExtension?: string;
-              fileSizeBytes?: number | null;
-              localArchiveRelPath: string | null;
-            }>
-          ).map((rec) => ({
-            uid: rec.id,
-            originalFileName: rec.originalFileName,
-            file: null,
-            fileSizeBytes: rec.fileSizeBytes ?? null,
-            previewUrl: `/api/documents/${encodeURIComponent(rec.id)}/pdf`,
-            status: "confirmed",
-            metadata: {
-              id: rec.docId,
-              datumA: rec.datumA,
-              datumPrejema: rec.datumPrejema,
-              datumDokumenta: rec.datumDokumenta ?? "",
-              mesecObracuna: rec.mesecObracuna,
-              vrstaDokumenta: rec.vrstaDokumenta,
-              podjetje: rec.podjetje,
-              sifraPodjetja: rec.sifraPodjetja,
-              stInterneFakture: rec.stInterneFakture,
-              stDobaviteljeveFakture: rec.stDobaviteljeveFakture,
-              naslovnik: rec.naslovnik,
-              vrstaStoritve: rec.vrstaStoritve,
-              neto: rec.neto,
-              ddv: rec.ddv,
-              bruto: rec.bruto,
-              valuta: normalizeCurrencyCode(rec.valuta),
-              placano: rec.placano,
-              zalozenaSredstva: rec.zalozenaSredstva,
-              vkljuciVTerminskiPlan: Boolean(rec.vkljuciVTerminskiPlan),
-              imeDatotekePoMeri: rec.imeDatotekePoMeri ?? "",
-              fileExtension:
-                rec.fileExtension ||
-                extractSafeFileExtension(rec.originalFileName) ||
-                ".pdf",
-            },
-            confidence: {
-              datumPrejema: "high",
-              datumDokumenta: "high",
-              mesecObracuna: "high",
-              vrstaDokumenta: "high",
-              podjetje: "high",
-              sifraPodjetja: "high",
-              stInterneFakture: "high",
-              stDobaviteljeveFakture: "high",
-              naslovnik: "high",
-              vrstaStoritve: "high",
-              neto: "high",
-              ddv: "high",
-              bruto: "high",
-              valuta: "high",
-              placano: "high",
-              zalozenaSredstva: "high",
-            },
-            missingFields: [],
-            warnings: [],
-            dbId: rec.id,
-            localArchiveRelPath: rec.localArchiveRelPath,
-            archiveState: "saved",
-            archiveSummary: "Shranjeno lokalno",
-            archiveWarnings: [],
-            archivedOffDesk: true,
-          }));
+      Promise.all([
+        fetch("/api/settings")
+          .then((res) => (res.ok ? res.json() : null))
+          .catch(() => null),
+        fetch("/api/documents")
+          .then((res) => (res.ok ? res.json() : null))
+          .catch(() => null),
+      ]).then(
+        ([settingsRes, data]: [
+          {
+            storageMode?: StorageMode;
+            exists?: boolean;
+            settings?: PersistentWorkspaceSettings | null;
+          } | null,
+          {
+            documents?: unknown[];
+            nextId?: number | null;
+          } | null,
+        ]) => {
+          if (cancelled) return;
 
-          if (hydrated.length > 0) {
+          const docsArray = Array.isArray(data?.documents)
+            ? (data!.documents as Array<{
+                id: string;
+                docId: number;
+                datumA: string;
+                datumPrejema: string;
+                datumDokumenta?: string;
+                mesecObracuna: string;
+                vrstaDokumenta: DocumentMetadata["vrstaDokumenta"];
+                podjetje: string;
+                sifraPodjetja: string;
+                stInterneFakture: string;
+                stDobaviteljeveFakture: string;
+                naslovnik: string;
+                vrstaStoritve: string;
+                neto: number | null;
+                ddv: number | null;
+                bruto: number | null;
+                valuta?: DocumentMetadata["valuta"];
+                placano: DocumentMetadata["placano"];
+                zalozenaSredstva: DocumentMetadata["zalozenaSredstva"];
+                vkljuciVTerminskiPlan?: boolean;
+                imeDatotekePoMeri?: string;
+                originalFileName: string;
+                fileExtension?: string;
+                fileSizeBytes?: number | null;
+                localArchiveRelPath: string | null;
+              }>)
+            : [];
+
+          const maxConfirmedDocId = docsArray.reduce(
+            (max, rec) =>
+              Number.isInteger(rec.docId) ? Math.max(max, rec.docId) : max,
+            0
+          );
+
+          if (settingsRes?.exists && settingsRes.settings) {
+            const srv = settingsRes.settings;
+            const resolvedNextId = Math.max(
+              srv.nextId,
+              maxConfirmedDocId >= 1 ? maxConfirmedDocId + 1 : 0
+            );
+            nextIdRef.current = resolvedNextId;
+            persistedNextIdRef.current = resolvedNextId;
+            setStartingId(resolvedNextId);
+            setNextId(resolvedNextId);
+
+            if (Array.isArray(srv.companies) && srv.companies.length > 0) {
+              const sanitized = sanitizeCompaniesRegistry(srv.companies);
+              companiesRef.current = sanitized;
+              setCompanies(sanitized);
+            }
+            if (isAllowedGeminiModel(srv.geminiModel)) {
+              geminiModelRef.current = srv.geminiModel;
+              setGeminiModel(srv.geminiModel);
+            }
+            queueSpeedRef.current = srv.queueSpeed;
+            setQueueSpeed(srv.queueSpeed);
+            adaptiveDelayMsRef.current =
+              QUEUE_DELAY_BY_SPEED[srv.queueSpeed] ?? QUEUE_DELAY_BY_SPEED.auto;
+            if (srv.namingRule) {
+              const parsedRule = FilenameRuleConfigSchema.safeParse(
+                srv.namingRule
+              );
+              if (parsedRule.success) {
+                filenameRuleRef.current = parsedRule.data;
+                setFilenameRule(parsedRule.data);
+              }
+            }
+            persistSettingsSnapshot(
+              {
+                nextId: resolvedNextId,
+                companies: companiesRef.current,
+                geminiModel: geminiModelRef.current,
+                queueSpeed: queueSpeedRef.current,
+                namingRule: filenameRuleRef.current,
+              },
+              { syncServer: false }
+            );
+          } else {
+            const serverLedgerNext =
+              typeof data?.nextId === "number" && data.nextId >= 1
+                ? data.nextId
+                : 0;
+            const resolvedNextId = Math.max(
+              nextIdRef.current,
+              serverLedgerNext,
+              maxConfirmedDocId >= 1 ? maxConfirmedDocId + 1 : 0
+            );
+            nextIdRef.current = resolvedNextId;
+            persistedNextIdRef.current = resolvedNextId;
+            setStartingId(resolvedNextId);
+            setNextId(resolvedNextId);
+            persistSettingsSnapshot(
+              { nextId: resolvedNextId },
+              { syncServer: true }
+            );
+          }
+
+          if (docsArray.length > 0) {
+            const hydrated: WorkspaceDocument[] = docsArray.map((rec) => ({
+              uid: rec.id,
+              originalFileName: rec.originalFileName,
+              file: null,
+              fileSizeBytes: rec.fileSizeBytes ?? null,
+              previewUrl: `/api/documents/${encodeURIComponent(rec.id)}/pdf`,
+              status: "confirmed",
+              metadata: {
+                id: rec.docId,
+                datumA: rec.datumA,
+                datumPrejema: rec.datumPrejema,
+                datumDokumenta: rec.datumDokumenta ?? "",
+                mesecObracuna: rec.mesecObracuna,
+                vrstaDokumenta: rec.vrstaDokumenta,
+                podjetje: rec.podjetje,
+                sifraPodjetja: rec.sifraPodjetja,
+                stInterneFakture: rec.stInterneFakture,
+                stDobaviteljeveFakture: rec.stDobaviteljeveFakture,
+                naslovnik: rec.naslovnik,
+                vrstaStoritve: rec.vrstaStoritve,
+                neto: rec.neto,
+                ddv: rec.ddv,
+                bruto: rec.bruto,
+                valuta: normalizeCurrencyCode(rec.valuta),
+                placano: rec.placano,
+                zalozenaSredstva: rec.zalozenaSredstva,
+                vkljuciVTerminskiPlan: Boolean(rec.vkljuciVTerminskiPlan),
+                imeDatotekePoMeri: rec.imeDatotekePoMeri ?? "",
+                fileExtension:
+                  rec.fileExtension ||
+                  extractSafeFileExtension(rec.originalFileName) ||
+                  ".pdf",
+              },
+              confidence: {
+                datumPrejema: "high",
+                datumDokumenta: "high",
+                mesecObracuna: "high",
+                vrstaDokumenta: "high",
+                podjetje: "high",
+                sifraPodjetja: "high",
+                stInterneFakture: "high",
+                stDobaviteljeveFakture: "high",
+                naslovnik: "high",
+                vrstaStoritve: "high",
+                neto: "high",
+                ddv: "high",
+                bruto: "high",
+                valuta: "high",
+                placano: "high",
+                zalozenaSredstva: "high",
+              },
+              missingFields: [],
+              warnings: [],
+              dbId: rec.id,
+              localArchiveRelPath: rec.localArchiveRelPath,
+              archiveState: "saved",
+              archiveSummary: "Shranjeno lokalno",
+              archiveWarnings: [],
+              archivedOffDesk: true,
+            }));
+
             setAllDocuments((prev) => {
               const existingIds = new Set(prev.map((d) => d.metadata.id));
               const toPrepend = hydrated.filter(
@@ -806,27 +856,28 @@ export function DocumentStoreProvider({
               return [...toPrepend, ...prev];
             });
           }
-          if (typeof data.nextId === "number" && data.nextId >= 1) {
-            persistedNextIdRef.current = Math.max(
-              persistedNextIdRef.current,
-              data.nextId
-            );
-            nextIdRef.current = Math.max(nextIdRef.current, data.nextId);
-            setNextId(nextIdRef.current);
-          }
-        })
-        .catch(() => {});
+        }
+      );
     };
 
     const hydrateBrowserModeDocuments = () => {
       const ledger = readBrowserLedger();
-      if (typeof ledger.nextId === "number" && ledger.nextId >= 1) {
-        persistedNextIdRef.current = Math.max(
-          persistedNextIdRef.current,
-          ledger.nextId
+      // V načinu `browser` nikoli ne znižaj ali prepiši `nextId` iz `inpro_persistent_settings_v1`;
+      // povečaj ga samo, če v `ledger.documents` obstajajo dokumenti z višjim ID-jem.
+      if (ledger.documents.length > 0) {
+        const maxDocId = ledger.documents.reduce(
+          (max, rec) =>
+            Number.isInteger(rec.docId) ? Math.max(max, rec.docId) : max,
+          0
         );
-        nextIdRef.current = Math.max(nextIdRef.current, ledger.nextId);
-        setNextId(nextIdRef.current);
+        if (maxDocId >= 1 && maxDocId + 1 > nextIdRef.current) {
+          const bumped = maxDocId + 1;
+          nextIdRef.current = bumped;
+          persistedNextIdRef.current = bumped;
+          setStartingId(bumped);
+          setNextId(bumped);
+          persistSettingsSnapshot({ nextId: bumped }, { syncServer: false });
+        }
       }
 
       if (ledger.documents.length === 0) return;
@@ -951,7 +1002,10 @@ export function DocumentStoreProvider({
       )
       .catch(() => {
         if (cancelled) return;
-        hydrateLocalModeDocuments();
+        // Ob omrežni napaki ohrani lokalno hidratirani `nextId` brez prepisovanja s `70001`
+        if (storageModeRef.current === "browser") {
+          hydrateBrowserModeDocuments();
+        }
       });
 
     const activeUrls = urlsRef.current;
@@ -964,7 +1018,7 @@ export function DocumentStoreProvider({
       }
       activeUrls.clear();
     };
-  }, []);
+  }, [persistSettingsSnapshot]);
 
   const refreshAiUsage = useCallback(
     async (modelOverride?: AllowedGeminiModel) => {
@@ -1008,45 +1062,95 @@ export function DocumentStoreProvider({
   );
 
   const updateSettings = useCallback(
-    (next: SettingsState) => {
+    (next: SettingsState): number => {
       const normalizedCompanies = sanitizeCompaniesRegistry(next.companies);
       const safeNextId =
         Number.isInteger(next.startingId) && next.startingId >= 1
           ? next.startingId
-          : 70001;
+          : nextIdRef.current;
 
-      setStartingId(safeNextId);
-      setNextId(safeNextId);
-      nextIdRef.current = safeNextId;
-      persistedNextIdRef.current = safeNextId;
-
-      setCompanies(normalizedCompanies);
-      companiesRef.current = normalizedCompanies;
-
-      // Uskladi šifre na nepotrjenih dokumentih na Delovni mizi
-      setAllDocuments((prev) =>
-        prev.map((doc) => {
-          if (doc.archivedOffDesk || doc.status === "confirmed") return doc;
-          const matchedByName = normalizedCompanies.find(
-            (c) =>
-              c.name.trim().toUpperCase() ===
-              doc.metadata.podjetje.trim().toUpperCase()
-          );
-          if (
-            matchedByName &&
-            matchedByName.code !== doc.metadata.sifraPodjetja
-          ) {
+      let effectiveNextId = safeNextId;
+      if (next.renumberUnconfirmed) {
+        let seq = safeNextId;
+        setAllDocuments((prev) =>
+          prev.map((doc) => {
+            if (doc.archivedOffDesk || doc.status === "confirmed") {
+              const matchedByName = normalizedCompanies.find(
+                (c) =>
+                  c.name.trim().toUpperCase() ===
+                  doc.metadata.podjetje.trim().toUpperCase()
+              );
+              if (
+                !doc.archivedOffDesk &&
+                doc.status !== "confirmed" &&
+                matchedByName
+              ) {
+                return {
+                  ...doc,
+                  metadata: {
+                    ...doc.metadata,
+                    sifraPodjetja: matchedByName.code,
+                  },
+                };
+              }
+              return doc;
+            }
+            const assigned = seq;
+            seq += 1;
+            const matchedByName = normalizedCompanies.find(
+              (c) =>
+                c.name.trim().toUpperCase() ===
+                doc.metadata.podjetje.trim().toUpperCase()
+            );
             return {
               ...doc,
               metadata: {
                 ...doc.metadata,
-                sifraPodjetja: matchedByName.code,
+                id: assigned,
+                sifraPodjetja: matchedByName
+                  ? matchedByName.code
+                  : doc.metadata.sifraPodjetja,
               },
             };
-          }
-          return doc;
-        })
-      );
+          })
+        );
+        const unconfirmedCount = allDocumentsRef.current.filter(
+          (doc) => !doc.archivedOffDesk && doc.status !== "confirmed"
+        ).length;
+        effectiveNextId = safeNextId + unconfirmedCount;
+      } else {
+        setAllDocuments((prev) =>
+          prev.map((doc) => {
+            if (doc.archivedOffDesk || doc.status === "confirmed") return doc;
+            const matchedByName = normalizedCompanies.find(
+              (c) =>
+                c.name.trim().toUpperCase() ===
+                doc.metadata.podjetje.trim().toUpperCase()
+            );
+            if (
+              matchedByName &&
+              matchedByName.code !== doc.metadata.sifraPodjetja
+            ) {
+              return {
+                ...doc,
+                metadata: {
+                  ...doc.metadata,
+                  sifraPodjetja: matchedByName.code,
+                },
+              };
+            }
+            return doc;
+          })
+        );
+      }
+
+      setStartingId(effectiveNextId);
+      setNextId(effectiveNextId);
+      nextIdRef.current = effectiveNextId;
+      persistedNextIdRef.current = effectiveNextId;
+
+      setCompanies(normalizedCompanies);
+      companiesRef.current = normalizedCompanies;
 
       setGeminiModel(next.geminiModel);
       geminiModelRef.current = next.geminiModel;
@@ -1065,21 +1169,13 @@ export function DocumentStoreProvider({
         };
       });
 
-      try {
-        localStorage.setItem(
-          SETTINGS_STORAGE_KEY,
-          JSON.stringify({
-            startingId: safeNextId,
-            companies: normalizedCompanies,
-            geminiModel: next.geminiModel,
-            queueSpeed: next.queueSpeed,
-            queueSpeedMigrationVersion: QUEUE_SPEED_MIGRATION_VERSION,
-            companiesMigrationVersion: COMPANIES_MIGRATION_VERSION,
-          })
-        );
-      } catch {
-        // Ignore storage errors
-      }
+      persistSettingsSnapshot({
+        nextId: effectiveNextId,
+        companies: normalizedCompanies,
+        geminiModel: next.geminiModel,
+        queueSpeed: next.queueSpeed,
+        namingRule: filenameRuleRef.current,
+      });
 
       if (storageModeRef.current === "browser") {
         const confirmedDocs = allDocumentsRef.current.filter(
@@ -1098,12 +1194,13 @@ export function DocumentStoreProvider({
           archivedOffDesk: Boolean(d.archivedOffDesk),
           confirmedAt: new Date().toISOString(),
         }));
-        writeBrowserLedger(records, safeNextId);
+        writeBrowserLedger(records, effectiveNextId);
       }
 
       void refreshAiUsage(next.geminiModel);
+      return effectiveNextId;
     },
-    [refreshAiUsage]
+    [persistSettingsSnapshot, refreshAiUsage]
   );
 
   const updateCompaniesRegistry = useCallback(
@@ -1136,23 +1233,9 @@ export function DocumentStoreProvider({
         })
       );
 
-      try {
-        localStorage.setItem(
-          SETTINGS_STORAGE_KEY,
-          JSON.stringify({
-            startingId: nextIdRef.current,
-            companies: normalizedCompanies,
-            geminiModel: geminiModelRef.current,
-            queueSpeed: queueSpeedRef.current,
-            queueSpeedMigrationVersion: QUEUE_SPEED_MIGRATION_VERSION,
-            companiesMigrationVersion: COMPANIES_MIGRATION_VERSION,
-          })
-        );
-      } catch {
-        // Ignore storage errors
-      }
+      persistSettingsSnapshot({ companies: normalizedCompanies });
     },
-    []
+    [persistSettingsSnapshot]
   );
 
   const importWorkspaceBackup = useCallback(
@@ -1263,14 +1346,6 @@ export function DocumentStoreProvider({
         if (parsedRule.success) {
           setFilenameRule(parsedRule.data);
           filenameRuleRef.current = parsedRule.data;
-          try {
-            localStorage.setItem(
-              FILENAME_RULE_STORAGE_KEY,
-              JSON.stringify(parsedRule.data)
-            );
-          } catch {
-            // Ignore storage errors
-          }
         }
       }
 
@@ -1286,34 +1361,26 @@ export function DocumentStoreProvider({
     [updateSettings]
   );
 
-  const updateFilenameRule = useCallback((next: FilenameRuleConfig) => {
-    const normalized: FilenameRuleConfig = {
-      ...next,
-      template: next.template.trim(),
-      aiInstruction: next.aiInstruction.trim(),
-      summary: next.summary.trim(),
-    };
-    setFilenameRule(normalized);
-    filenameRuleRef.current = normalized;
-    try {
-      localStorage.setItem(
-        FILENAME_RULE_STORAGE_KEY,
-        JSON.stringify(normalized)
-      );
-    } catch {
-      // Ignore storage errors
-    }
-  }, []);
+  const updateFilenameRule = useCallback(
+    (next: FilenameRuleConfig) => {
+      const normalized: FilenameRuleConfig = {
+        ...next,
+        template: next.template.trim(),
+        aiInstruction: next.aiInstruction.trim(),
+        summary: next.summary.trim(),
+      };
+      setFilenameRule(normalized);
+      filenameRuleRef.current = normalized;
+      persistSettingsSnapshot({ namingRule: normalized });
+    },
+    [persistSettingsSnapshot]
+  );
 
   const resetFilenameRule = useCallback(() => {
     setFilenameRule(DEFAULT_FILENAME_RULE);
     filenameRuleRef.current = DEFAULT_FILENAME_RULE;
-    try {
-      localStorage.removeItem(FILENAME_RULE_STORAGE_KEY);
-    } catch {
-      // Ignore storage errors
-    }
-  }, []);
+    persistSettingsSnapshot({ namingRule: DEFAULT_FILENAME_RULE });
+  }, [persistSettingsSnapshot]);
 
   const syncBrowserLedger = useCallback(
     (docs: WorkspaceDocument[], minNextId?: number) => {
@@ -1321,18 +1388,22 @@ export function DocumentStoreProvider({
       const confirmedDocs = docs.filter((d) => d.status === "confirmed");
       const maxDocId = confirmedDocs.reduce(
         (max, d) => Math.max(max, d.metadata.id),
-        70000
+        0
       );
       const nextIdVal = Math.max(
-        70001,
         persistedNextIdRef.current,
         nextIdRef.current,
-        minNextId ?? 70001,
-        maxDocId + 1
+        minNextId ?? 0,
+        maxDocId >= 1 ? maxDocId + 1 : 0
       );
+      const didAdvance = nextIdVal > nextIdRef.current;
       persistedNextIdRef.current = nextIdVal;
       nextIdRef.current = nextIdVal;
       setNextId(nextIdVal);
+      if (didAdvance) {
+        setStartingId(nextIdVal);
+        persistSettingsSnapshot({ nextId: nextIdVal }, { syncServer: false });
+      }
 
       const records: BrowserLedgerRecord[] = confirmedDocs.map((d) => ({
         id: d.uid,
@@ -1349,7 +1420,7 @@ export function DocumentStoreProvider({
       }));
       writeBrowserLedger(records, nextIdVal);
     },
-    []
+    [persistSettingsSnapshot]
   );
 
   const persistBrowserBytes = useCallback(
@@ -1628,7 +1699,10 @@ export function DocumentStoreProvider({
           );
         }
 
-        const nextId = payload.nextId;
+        const excelNextId = payload.nextId;
+        // Strogo pravilo: uvožen Excel lahko `nextId` samo poviša, nikoli zniža
+        const effectiveNextId = Math.max(nextIdRef.current, excelNextId);
+        const shouldBump = effectiveNextId > nextIdRef.current;
 
         setLinkedExcel({
           file,
@@ -1636,53 +1710,50 @@ export function DocumentStoreProvider({
           sheetName: payload.sheetName || "List1",
           existingRows: payload.existingRows ?? 0,
           maxId: payload.maxId ?? null,
-          nextId,
+          nextId: effectiveNextId,
           hasIssueDateColumn: Boolean(payload.hasIssueDateColumn),
           issueDateColumnHeader: payload.issueDateColumnHeader ?? "DATUM DOKUMENTA",
           issueDateColumnLetter: payload.issueDateColumnLetter ?? "P",
           willAddIssueDateColumn: payload.willAddIssueDateColumn ?? true,
         });
 
-        setStartingId(nextId);
-        try {
-          localStorage.setItem(
-            SETTINGS_STORAGE_KEY,
-            JSON.stringify({
-              startingId: nextId,
-              companies,
-              geminiModel: geminiModelRef.current,
-              queueSpeed: queueSpeedRef.current,
-              queueSpeedMigrationVersion: QUEUE_SPEED_MIGRATION_VERSION,
-            })
-          );
-        } catch {
-          // Ignore storage errors
-        }
-
-        let renumbered: WorkspaceDocument[] | null = null;
-        setAllDocuments((prev) => {
-          let seq = nextId;
-          const mapped = prev.map((doc) => {
-            const assigned = seq;
-            seq += 1;
-            return {
-              ...doc,
-              metadata: {
-                ...doc.metadata,
-                id: assigned,
-              },
-            };
+        let finalNextId = effectiveNextId;
+        if (shouldBump) {
+          let seq = effectiveNextId;
+          let renumberedSnapshot: WorkspaceDocument[] | null = null;
+          setAllDocuments((prev) => {
+            const mapped = prev.map((doc) => {
+              if (doc.archivedOffDesk || doc.status === "confirmed") {
+                return doc;
+              }
+              const assigned = seq;
+              seq += 1;
+              return {
+                ...doc,
+                metadata: {
+                  ...doc.metadata,
+                  id: assigned,
+                },
+              };
+            });
+            finalNextId = seq;
+            renumberedSnapshot = mapped;
+            return mapped;
           });
-          nextIdRef.current = seq;
-          persistedNextIdRef.current = Math.max(persistedNextIdRef.current, seq);
-          renumbered = mapped;
-          return mapped;
-        });
-        if (renumbered) {
-          syncBrowserLedger(renumbered, nextIdRef.current);
+          nextIdRef.current = finalNextId;
+          persistedNextIdRef.current = Math.max(
+            persistedNextIdRef.current,
+            finalNextId
+          );
+          setStartingId(finalNextId);
+          setNextId(finalNextId);
+          persistSettingsSnapshot({ nextId: finalNextId });
+          if (renumberedSnapshot && storageModeRef.current === "browser") {
+            syncBrowserLedger(renumberedSnapshot, finalNextId);
+          }
         }
 
-        return nextId;
+        return finalNextId;
       } catch (err) {
         setLinkedExcelError(
           err instanceof Error
@@ -1694,7 +1765,7 @@ export function DocumentStoreProvider({
         setLinkingExcel(false);
       }
     },
-    [companies, syncBrowserLedger]
+    [persistSettingsSnapshot, syncBrowserLedger]
   );
 
   const syncQueueProgress = useCallback((active: boolean) => {
@@ -2452,7 +2523,13 @@ export function DocumentStoreProvider({
         bufferedFiles.length
       );
       nextIdRef.current = nextIdAfter;
+      persistedNextIdRef.current = Math.max(
+        persistedNextIdRef.current,
+        nextIdAfter
+      );
       setNextId(nextIdAfter);
+      setStartingId(nextIdAfter);
+      persistSettingsSnapshot({ nextId: nextIdAfter });
 
       const staged = bufferedFiles.map(({ file, bytes }, idx) => {
         const assignedId = allocatedIds[idx]!;
@@ -3152,11 +3229,16 @@ export function DocumentStoreProvider({
           null;
 
         if (typeof payload.nextId === "number" && payload.nextId >= 1) {
-          persistedNextIdRef.current = Math.max(
+          const bumpedNext = Math.max(
             persistedNextIdRef.current,
+            nextIdRef.current,
             payload.nextId
           );
-          nextIdRef.current = Math.max(nextIdRef.current, payload.nextId);
+          persistedNextIdRef.current = bumpedNext;
+          nextIdRef.current = bumpedNext;
+          setNextId(bumpedNext);
+          setStartingId(bumpedNext);
+          persistSettingsSnapshot({ nextId: bumpedNext }, { syncServer: false });
         }
 
         setAllDocuments((prev) =>
@@ -3247,6 +3329,14 @@ export function DocumentStoreProvider({
           : doc
       );
       setAllDocuments(updatedList);
+      if (parsed.data.id + 1 > nextIdRef.current) {
+        const bumped = parsed.data.id + 1;
+        nextIdRef.current = bumped;
+        persistedNextIdRef.current = Math.max(persistedNextIdRef.current, bumped);
+        setNextId(bumped);
+        setStartingId(bumped);
+        persistSettingsSnapshot({ nextId: bumped });
+      }
       if (isBrowserMode) {
         syncBrowserLedger(updatedList, parsed.data.id + 1);
         void persistBrowserBytes(
@@ -3494,11 +3584,16 @@ export function DocumentStoreProvider({
           target.localArchiveRelPath;
 
         if (typeof payload.nextId === "number" && payload.nextId >= 1) {
-          persistedNextIdRef.current = Math.max(
+          const bumpedNext = Math.max(
             persistedNextIdRef.current,
+            nextIdRef.current,
             payload.nextId
           );
-          nextIdRef.current = Math.max(nextIdRef.current, payload.nextId);
+          persistedNextIdRef.current = bumpedNext;
+          nextIdRef.current = bumpedNext;
+          setNextId(bumpedNext);
+          setStartingId(bumpedNext);
+          persistSettingsSnapshot({ nextId: bumpedNext }, { syncServer: false });
         }
 
         setAllDocuments((prev) =>
@@ -4004,14 +4099,22 @@ export function DocumentStoreProvider({
     if (!bulkConfirmLockRef.current) {
       setBulkConfirmState(null);
     }
-    nextIdRef.current = Math.max(
+    const preservedNextId = Math.max(
+      nextIdRef.current,
       persistedNextIdRef.current,
-      linkedExcel ? linkedExcel.nextId : startingId,
       maxConfirmedId + 1
     );
-  }, [linkedExcel, startingId, syncBrowserLedger, syncQueueProgress]);
+    nextIdRef.current = preservedNextId;
+    persistedNextIdRef.current = preservedNextId;
+    setNextId(preservedNextId);
+    setStartingId(preservedNextId);
+    persistSettingsSnapshot({ nextId: preservedNextId });
+  }, [persistSettingsSnapshot, syncBrowserLedger, syncQueueProgress]);
 
   const clearBrowserWorkspaceOnLogout = useCallback(async () => {
+    // Pred čiščenjem začasnih dokumentov zagotovi, da sta zadnji `nextId` in vse nastavitve
+    // varno shranjeni v `inpro_persistent_settings_v1` (in se NE izbrišeta ob odjavi).
+    persistSettingsSnapshot(undefined, { syncServer: false });
     for (const url of urlsRef.current) {
       if (url.startsWith("blob:")) {
         URL.revokeObjectURL(url);
@@ -4020,9 +4123,8 @@ export function DocumentStoreProvider({
     urlsRef.current.clear();
     setAllDocuments([]);
     setSelectedUid(null);
-    clearBrowserLedger();
-    await clearAllBrowserFileBytes();
-  }, []);
+    await clearBrowserTemporaryWorkspaceData();
+  }, [persistSettingsSnapshot]);
 
   const archiveClearLedger = useCallback(async (): Promise<ArchiveClearResponse> => {
     if (storageModeRef.current === "browser") {
@@ -4032,36 +4134,25 @@ export function DocumentStoreProvider({
       const clearedCount = confirmedDocs.length;
       const maxConfirmedId = confirmedDocs.reduce(
         (max, d) => Math.max(max, d.metadata.id),
-        70000
+        0
       );
       const preservedNextId = Math.max(
-        70001,
         persistedNextIdRef.current,
         nextIdRef.current,
-        maxConfirmedId + 1
+        maxConfirmedId >= 1 ? maxConfirmedId + 1 : 0
       );
 
       persistedNextIdRef.current = preservedNextId;
       nextIdRef.current = preservedNextId;
       setStartingId(preservedNextId);
+      setNextId(preservedNextId);
 
       writeBrowserLedger([], preservedNextId);
-      await clearAllBrowserFileBytes();
-
-      try {
-        localStorage.setItem(
-          SETTINGS_STORAGE_KEY,
-          JSON.stringify({
-            startingId: preservedNextId,
-            companies: companiesRef.current,
-            geminiModel: geminiModelRef.current,
-            queueSpeed: queueSpeedRef.current,
-            queueSpeedMigrationVersion: QUEUE_SPEED_MIGRATION_VERSION,
-          })
-        );
-      } catch {
-        // Ignore storage errors
-      }
+      persistSettingsSnapshot({ nextId: preservedNextId }, { syncServer: false });
+      await clearBrowserTemporaryWorkspaceData().then(() => {
+        // V praznem ledgerju ohrani tudi `preservedNextId`
+        writeBrowserLedger([], preservedNextId);
+      });
 
       const remainingDeskUids: string[] = [];
       setAllDocuments((prev) =>
@@ -4110,29 +4201,16 @@ export function DocumentStoreProvider({
         };
       }
 
-      const nextId =
+      const resolvedNextId =
         typeof payload.nextId === "number" && payload.nextId >= 1
-          ? payload.nextId
-          : persistedNextIdRef.current;
+          ? Math.max(nextIdRef.current, persistedNextIdRef.current, payload.nextId)
+          : Math.max(nextIdRef.current, persistedNextIdRef.current);
 
-      persistedNextIdRef.current = nextId;
-      nextIdRef.current = Math.max(nextIdRef.current, nextId);
-      setStartingId(nextId);
-
-      try {
-        localStorage.setItem(
-          SETTINGS_STORAGE_KEY,
-          JSON.stringify({
-            startingId: nextId,
-            companies: companiesRef.current,
-            geminiModel: geminiModelRef.current,
-            queueSpeed: queueSpeedRef.current,
-            queueSpeedMigrationVersion: QUEUE_SPEED_MIGRATION_VERSION,
-          })
-        );
-      } catch {
-        // Ignore storage errors
-      }
+      persistedNextIdRef.current = resolvedNextId;
+      nextIdRef.current = resolvedNextId;
+      setStartingId(resolvedNextId);
+      setNextId(resolvedNextId);
+      persistSettingsSnapshot({ nextId: resolvedNextId });
 
       const remainingDeskUids: string[] = [];
       setAllDocuments((prev) =>
