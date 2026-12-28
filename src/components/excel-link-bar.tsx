@@ -11,6 +11,8 @@ import {
 } from "lucide-react";
 import { useRef } from "react";
 import { useDocumentStore } from "@/context/document-store";
+import { useToast } from "@/context/toast-store";
+import { formatExcelSizeMb } from "@/lib/client-excel";
 
 export function ExcelLinkBar({
   variant = "banner",
@@ -19,6 +21,7 @@ export function ExcelLinkBar({
   variant?: "banner" | "compact";
   onImported?: (nextId: number) => void;
 }) {
+  const { showToast } = useToast();
   const {
     linkedExcel,
     linkingExcel,
@@ -27,11 +30,38 @@ export function ExcelLinkBar({
     importExistingExcel,
     clearLinkedExcel,
     appendingToLinkedExcel,
+    excelOperationLabel,
     appendConfirmedRowsToLinkedExcel,
     confirmedDocuments,
   } = useDocumentStore();
 
   const inputRef = useRef<HTMLInputElement | null>(null);
+
+  const handleAppendClick = async () => {
+    const res = await appendConfirmedRowsToLinkedExcel();
+    if (res.ok) {
+      if (res.warning) {
+        showToast({
+          title: "Prenesene nove vrstice (.xlsx)",
+          description: res.warning,
+          tone: "info",
+          durationMs: 7000,
+        });
+      } else {
+        showToast({
+          title: "Dodano v obstoječi Excel",
+          description: `${res.fileName || "Excel"} · ${res.count ?? 0} vrstic dopisanih.`,
+          tone: "success",
+        });
+      }
+    } else if (res.error) {
+      showToast({
+        title: "Dodajanje v Excel ni uspelo",
+        description: res.error,
+        tone: "error",
+      });
+    }
+  };
 
   const handleFileSelected = async (
     e: React.ChangeEvent<HTMLInputElement>
@@ -49,7 +79,7 @@ export function ExcelLinkBar({
     <input
       ref={inputRef}
       type="file"
-      accept=".xlsx,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+      accept=".xlsx,.xls,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,application/vnd.ms-excel"
       className="sr-only"
       tabIndex={-1}
       onChange={handleFileSelected}
@@ -74,7 +104,7 @@ export function ExcelLinkBar({
             )}
             <span>
               {linkingExcel
-                ? "Berem Excel..."
+                ? excelOperationLabel || "Berem Excel ..."
                 : "Naloži obstoječi Excel (.xlsx)"}
             </span>
           </button>
@@ -83,7 +113,7 @@ export function ExcelLinkBar({
             <button
               type="button"
               disabled={appendingToLinkedExcel || confirmedDocuments.length === 0}
-              onClick={() => void appendConfirmedRowsToLinkedExcel()}
+              onClick={() => void handleAppendClick()}
               className="inline-flex items-center gap-1.5 rounded-lg bg-[#0F766E] px-3 py-1.5 text-xs font-semibold text-white transition-colors hover:bg-[#0D625B] disabled:cursor-not-allowed disabled:opacity-50 dark:bg-[#14B8A6] dark:text-[#09090B] dark:hover:bg-[#2DD4BF]"
             >
               {appendingToLinkedExcel ? (
@@ -91,7 +121,9 @@ export function ExcelLinkBar({
               ) : (
                 <FileSpreadsheet className="h-3.5 w-3.5" />
               )}
-              Dodaj podatke v obstoječi Excel
+              {appendingToLinkedExcel
+                ? excelOperationLabel || "Dopisujem v Excel ..."
+                : "Dodaj podatke v obstoječi Excel"}
             </button>
           )}
 
@@ -163,7 +195,8 @@ export function ExcelLinkBar({
                   )}
                 </div>
                 <p className="mt-1 truncate text-[11px] text-slate-500 dark:text-zinc-400">
-                  Datoteka: <span className="font-mono">{linkedExcel.fileName}</span> (list: {linkedExcel.sheetName})
+                  Datoteka: <span className="font-mono">{linkedExcel.fileName}</span> (
+                  {formatExcelSizeMb(linkedExcel.fileSizeBytes)}, list: {linkedExcel.sheetName})
                 </p>
               </>
             ) : (
@@ -195,7 +228,7 @@ export function ExcelLinkBar({
             )}
             <span>
               {linkingExcel
-                ? "Berem Excel..."
+                ? excelOperationLabel || "Berem Excel ..."
                 : linkedExcel
                 ? "Zamenjaj Excel"
                 : "Naloži obstoječi Excel (.xlsx)"}
@@ -206,7 +239,7 @@ export function ExcelLinkBar({
             <button
               type="button"
               disabled={appendingToLinkedExcel || confirmedDocuments.length === 0}
-              onClick={() => void appendConfirmedRowsToLinkedExcel()}
+              onClick={() => void handleAppendClick()}
               className="inline-flex items-center gap-1.5 rounded-lg bg-[#0F766E] px-3 py-2 text-xs font-semibold text-white shadow-sm transition-colors hover:bg-[#0D625B] disabled:cursor-not-allowed disabled:opacity-50 dark:bg-[#14B8A6] dark:text-[#09090B] dark:hover:bg-[#2DD4BF]"
             >
               {appendingToLinkedExcel ? (
@@ -214,7 +247,11 @@ export function ExcelLinkBar({
               ) : (
                 <FileSpreadsheet className="h-3.5 w-3.5" />
               )}
-              <span>Dodaj podatke v obstoječi Excel</span>
+              <span>
+                {appendingToLinkedExcel
+                  ? excelOperationLabel || "Dopisujem v Excel ..."
+                  : "Dodaj podatke v obstoječi Excel"}
+              </span>
             </button>
           )}
 

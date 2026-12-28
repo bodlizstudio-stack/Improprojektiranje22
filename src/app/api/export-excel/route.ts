@@ -22,7 +22,10 @@ import {
   SESSION_COOKIE_NAME,
   verifySessionToken,
 } from "@/lib/security/session";
-import { validateXlsxBuffer } from "@/lib/security/xlsx-validator";
+import {
+  OOXML_ZIP_GUARD_OPTIONS,
+  validateXlsxBuffer,
+} from "@/lib/security/xlsx-validator";
 import { inspectZipArchiveLimits, ZipLimitError } from "@/lib/security/zip-guard";
 
 export const runtime = "nodejs";
@@ -131,7 +134,7 @@ export async function POST(request: NextRequest) {
     }
 
     try {
-      await inspectZipArchiveLimits(xlsxBuffer);
+      await inspectZipArchiveLimits(xlsxBuffer, OOXML_ZIP_GUARD_OPTIONS);
     } catch (err) {
       return NextResponse.json(
         {

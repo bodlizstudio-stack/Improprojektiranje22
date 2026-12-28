@@ -185,6 +185,22 @@ import {
   readLocalServerSettings,
   writeLocalServerSettings,
 } from "../src/lib/storage/local-settings";
+import {
+  LINKED_EXCEL_META_STORAGE_KEY,
+  readLinkedExcelMetaOnly,
+  saveLinkedExcelInBrowser,
+} from "../src/lib/storage/browser-storage";
+import {
+  appendRowsToExcelViaJsZipXml,
+  appendRowsToExistingExcelInBrowser,
+  readExistingExcelMetaInBrowser,
+} from "../src/lib/client-excel";
+import {
+  LEGACY_XLS_ERROR_MESSAGE,
+  MAX_XLSX_SIZE_BYTES,
+  PASSWORD_PROTECTED_XLSX_ERROR_MESSAGE,
+  validateXlsxBuffer,
+} from "../src/lib/security/xlsx-validator";
 
 async function run() {
   console.log("1. Preverjanje datumov in formatiranja zneskov...");
@@ -4535,6 +4551,267 @@ async function run() {
   } finally {
     await fs.rm(tmpDir35, { recursive: true, force: true }).catch(() => {});
   }
+
+  console.log("36. Branje in dopisovanje velikega obstoječega Excela (10.500 vrstic, jszip + xml-append + .xls)...");
+  // 36.a Omejitve in validacija starega .xls / gesla / lahkih metapodatkov v localStorage
+  assert.equal(MAX_XLSX_SIZE_BYTES, 50 * 1024 * 1024, "Meja za Excel mora biti 50 MB");
+
+  const fakeOldXls = new Uint8Array([0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1, 0, 0, 0, 0]);
+  const oldXlsRes = validateXlsxBuffer(fakeOldXls, "stara_evidenca.xls");
+  assert.equal(oldXlsRes.valid, false);
+  assert.equal(oldXlsRes.error, LEGACY_XLS_ERROR_MESSAGE);
+
+  const oldXlsRenamedRes = validateXlsxBuffer(fakeOldXls, "preimenovana.xlsx");
+  assert.equal(oldXlsRenamedRes.valid, false);
+  assert.equal(oldXlsRenamedRes.error, LEGACY_XLS_ERROR_MESSAGE);
+
+  // Simuliraj OLE2 zaklenjen .xlsx (UTF-16LE "EncryptedPackage")
+  const marker = "EncryptedPackage";
+  const fakeEncrypted = new Uint8Array(64);
+  fakeEncrypted.set([0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1], 0);
+  for (let i = 0; i < marker.length; i += 1) {
+    fakeEncrypted[16 + i * 2] = marker.charCodeAt(i);
+    fakeEncrypted[16 + i * 2 + 1] = 0;
+  }
+  const encryptedRes = validateXlsxBuffer(fakeEncrypted, "zaklenjena.xlsx");
+  assert.equal(encryptedRes.valid, false);
+  assert.equal(encryptedRes.error, PASSWORD_PROTECTED_XLSX_ERROR_MESSAGE);
+
+  // Preveri, da `saveLinkedExcelInBrowser` v localStorage shrani izključno lahke metapodatke (< 1 KB)
+  const memMap36 = new Map<string, string>();
+  const mockStore36: StorageLike = {
+    getItem: (k) => memMap36.get(k) ?? null,
+    setItem: (k, v) => {
+      memMap36.set(k, v);
+    },
+    removeItem: (k) => {
+      memMap36.delete(k);
+    },
+  };
+  const dummyBigBytes36 = new Uint8Array(128 * 1024);
+  dummyBigBytes36.set([0x50, 0x4b, 0x03, 0x04], 0);
+  await saveLinkedExcelInBrowser(
+    {
+      fileName: "velika_evidenca.xlsx",
+      fileSizeBytes: dummyBigBytes36.byteLength,
+      sheetName: "Evidenca dokumentov",
+      existingRows: 10500,
+      maxId: 70950,
+      nextId: 70951,
+      hasIssueDateColumn: true,
+      issueDateColumnHeader: DOCUMENT_DATE_COLUMN_HEADER,
+      issueDateColumnLetter: "P",
+      willAddIssueDateColumn: false,
+    },
+    dummyBigBytes36,
+    mockStore36
+  );
+  const rawMeta36 = memMap36.get(LINKED_EXCEL_META_STORAGE_KEY) ?? "";
+  assert.ok(rawMeta36.length > 0 && rawMeta36.length < 1024, "localStorage sme vsebovati samo lahke metapodatke povezanega Excela");
+  assert.equal(readLinkedExcelMetaOnly(mockStore36)?.nextId, 70951);
+
+  // 36.b Hitro branje 10.500 vrstic z `xl/sharedStrings.xml` (ID od 60451 do 70950)
+  const zip36 = new JSZip();
+  zip36.file(
+    "[Content_Types].xml",
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>` +
+      `<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">` +
+      `<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>` +
+      `<Default Extension="xml" ContentType="application/xml"/>` +
+      `<Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>` +
+      `<Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>` +
+      `<Override PartName="/xl/sharedStrings.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sharedStrings+xml"/>` +
+      `<Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>` +
+      `</Types>`
+  );
+  zip36.file(
+    "_rels/.rels",
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>` +
+      `<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">` +
+      `<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>` +
+      `</Relationships>`
+  );
+  zip36.file(
+    "xl/workbook.xml",
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>` +
+      `<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">` +
+      `<sheets><sheet name="Evidenca dokumentov" sheetId="1" r:id="rId1"/></sheets>` +
+      `</workbook>`
+  );
+  zip36.file(
+    "xl/_rels/workbook.xml.rels",
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>` +
+      `<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">` +
+      `<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>` +
+      `<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/sharedStrings" Target="sharedStrings.xml"/>` +
+      `<Relationship Id="rId3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>` +
+      `</Relationships>`
+  );
+  zip36.file(
+    "xl/styles.xml",
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>` +
+      `<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">` +
+      `<fonts count="1"><font><sz val="11"/><name val="Calibri"/></font></fonts>` +
+      `<fills count="1"><fill><patternFill patternType="none"/></fill></fills>` +
+      `<borders count="1"><border/></borders>` +
+      `<cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>` +
+      `<cellXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/></cellXfs>` +
+      `</styleSheet>`
+  );
+
+  const sharedList36: string[] = [
+    ...EXCEL_COLUMNS.map((c) => c.header),
+    "INPRO GROUP D.O.O.",
+    "P_RAČUN",
+    "TEST DOBAVITELJ D.O.O.",
+    "REDNO DELO",
+  ];
+  zip36.file(
+    "xl/sharedStrings.xml",
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>` +
+      `<sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" count="${sharedList36.length}" uniqueCount="${sharedList36.length}">` +
+      sharedList36.map((s) => `<si><t>${s}</t></si>`).join("") +
+      `</sst>`
+  );
+
+  const rowChunks36: string[] = [];
+  rowChunks36.push(
+    `<row r="1">` +
+      EXCEL_COLUMNS.map(
+        (_, i) => `<c r="${excelColumnNumberToLetter(i + 1)}1" t="s"><v>${i}</v></c>`
+      ).join("") +
+      `</row>`
+  );
+  for (let i = 0; i < 10500; i += 1) {
+    const r = i + 2;
+    const idVal = 60451 + i;
+    rowChunks36.push(
+      `<row r="${r}">` +
+        `<c r="A${r}"><v>${idVal}</v></c>` +
+        `<c r="D${r}" t="s"><v>19</v></c>` +
+        `<c r="I${r}" t="s"><v>20</v></c>` +
+        `<c r="J${r}" t="s"><v>21</v></c>` +
+        `<c r="Q${r}" t="s"><v>18</v></c>` +
+        `</row>`
+    );
+  }
+  zip36.file(
+    "xl/worksheets/sheet1.xml",
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>` +
+      `<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">` +
+      `<dimension ref="A1:R10501"/>` +
+      `<sheetData>${rowChunks36.join("")}</sheetData>` +
+      `<autoFilter ref="A1:R10501"/>` +
+      `</worksheet>`
+  );
+
+  const largeXlsxBytes36 = await zip36.generateAsync({ type: "uint8array", compression: "DEFLATE" });
+  const t0Meta36 = Date.now();
+  const parsedMeta36 = await readExistingExcelMetaInBrowser(
+    largeXlsxBytes36,
+    "evidenca_10500.xlsx"
+  );
+  const metaDurationMs36 = Date.now() - t0Meta36;
+  assert.equal(parsedMeta36.parser, "jszip-xml");
+  assert.equal(parsedMeta36.existingRows, 10500);
+  assert.equal(parsedMeta36.maxId, 70950);
+  assert.equal(parsedMeta36.nextId, 70951);
+  assert.equal(parsedMeta36.hasIssueDateColumn, true);
+  assert.equal(parsedMeta36.issueDateColumnLetter, "P");
+  assert.ok(metaDurationMs36 < 5000, `Branje 10.500 vrstic mora biti hitro (trajalo ${metaDurationMs36} ms)`);
+
+  // 36.c Dopisovanje novih vrstic (jszip XML-append + primarni exceljs) z DATUM DOKUMENTA in zaščito pred Formula Injection
+  const docsToAppend36 = [
+    {
+      id: 70951,
+      datumA: "2026-12-15",
+      datumPrejema: "15.12.2026",
+      datumDokumenta: "10.12.2026",
+      mesecObracuna: "1.12.2026",
+      vrstaDokumenta: "P_RAČUN" as const,
+      podjetje: "INPRO GROUP D.O.O.",
+      sifraPodjetja: "6",
+      stInterneFakture: "",
+      stDobaviteljeveFakture: "F-2026-991",
+      naslovnik: "KOPER D.O.O.",
+      vrstaStoritve: "=SUM(1+1) TEST STORITEV",
+      neto: 100,
+      ddv: 22,
+      bruto: 122,
+      valuta: "EUR" as const,
+      placano: "" as const,
+      zalozenaSredstva: "" as const,
+      fileExtension: ".pdf",
+    },
+    {
+      id: 70952,
+      datumA: "2026-12-16",
+      datumPrejema: "16.12.2026",
+      datumDokumenta: "11.12.2026",
+      mesecObracuna: "1.12.2026",
+      vrstaDokumenta: "P_RAČUN" as const,
+      podjetje: "INPRO 22 DESIGN",
+      sifraPodjetja: "1",
+      stInterneFakture: "",
+      stDobaviteljeveFakture: "USD-77",
+      naslovnik: "ACME INC.",
+      vrstaStoritve: "LICENCA",
+      neto: 250,
+      ddv: 0,
+      bruto: 250,
+      valuta: "USD" as const,
+      placano: "plačano" as const,
+      zalozenaSredstva: "" as const,
+      fileExtension: ".pdf",
+    },
+  ];
+
+  // Preizkus 1: neposredni jszip XML-append na 10.500-vrstičnem Excelu
+  const xmlAppended36 = await appendRowsToExcelViaJsZipXml({
+    existingBytes: largeXlsxBytes36,
+    existingFileName: "evidenca_10500.xlsx",
+    documents: docsToAppend36,
+  });
+  assert.equal(xmlAppended36.method, "jszip-xml");
+  assert.equal(xmlAppended36.addedCount, 2);
+  const reReadMeta36 = await readExistingExcelMetaInBrowser(
+    xmlAppended36.bytes,
+    xmlAppended36.outputFileName
+  );
+  assert.equal(reReadMeta36.existingRows, 10502);
+  assert.equal(reReadMeta36.maxId, 70952);
+  assert.equal(reReadMeta36.nextId, 70953);
+
+  const checkXmlWb36 = new ExcelJS.Workbook();
+  const xmlArrBuf36 = new ArrayBuffer(xmlAppended36.bytes.byteLength);
+  new Uint8Array(xmlArrBuf36).set(xmlAppended36.bytes);
+  await checkXmlWb36.xlsx.load(xmlArrBuf36);
+  const checkXmlSheet36 = checkXmlWb36.worksheets[0]!;
+  assert.equal(checkXmlSheet36.getRow(10502).getCell(1).value, 70951);
+  assert.equal(checkXmlSheet36.getRow(10502).getCell(10).value, "'=SUM(1+1) TEST STORITEV");
+  const appendedDate36 = checkXmlSheet36.getRow(10502).getCell(16).value;
+  assert.ok(appendedDate36 instanceof Date, "DATUM DOKUMENTA mora biti pravi Excel datum (jszip XML-append)");
+  assert.equal(appendedDate36.toISOString().slice(0, 10), "2026-12-10");
+  assert.equal(checkXmlSheet36.getRow(10503).getCell(1).value, 70952);
+  assert.equal(checkXmlSheet36.getRow(10503).getCell(5).value, 1);
+
+  // Preizkus 2: celotni primarni `appendRowsToExistingExcelInBrowser` na majhnem obstoječem Excelu
+  const smallWb36 = buildExcelWorkbook([docsToAppend36[0]!]);
+  const smallBytes36 = new Uint8Array(await smallWb36.xlsx.writeBuffer());
+  const primaryAppended36 = await appendRowsToExistingExcelInBrowser({
+    existingBytes: smallBytes36,
+    existingFileName: "mala_evidenca.xlsx",
+    documents: [docsToAppend36[1]!],
+  });
+  assert.equal(primaryAppended36.method, "exceljs");
+  assert.equal(primaryAppended36.addedCount, 1);
+  const primaryMeta36 = await readExistingExcelMetaInBrowser(
+    primaryAppended36.bytes,
+    primaryAppended36.outputFileName
+  );
+  assert.equal(primaryMeta36.existingRows, 2);
+  assert.equal(primaryMeta36.maxId, 70952);
+  assert.equal(primaryMeta36.nextId, 70953);
 
   console.log("VSI TESTI OSNOVNE LOGIKE SO USPEŠNO OPRAVLJENI!");
 }

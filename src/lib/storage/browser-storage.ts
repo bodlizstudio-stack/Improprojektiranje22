@@ -21,9 +21,25 @@ export const PERSISTENT_SETTINGS_STORAGE_KEY = "inpro_persistent_settings_v1";
 export const LEGACY_SETTINGS_STORAGE_KEY = "inpro22_workspace_settings_v1";
 export const LEGACY_FILENAME_RULE_STORAGE_KEY = "inpro22_filename_rule_v1";
 export const BROWSER_LEDGER_STORAGE_KEY = "inpro22_browser_ledger_v1";
+export const LINKED_EXCEL_META_STORAGE_KEY = "inpro_linked_excel_meta_v1";
+export const LINKED_EXCEL_IDB_UID = "__inpro_linked_excel_v1__";
 export const BROWSER_FILES_DB_NAME = "inpro22_browser_files_v1";
 export const BROWSER_FILES_STORE_NAME = "files";
 export const DEFAULT_STARTING_ID = 70001;
+
+export interface PersistedLinkedExcelMeta {
+  fileName: string;
+  fileSizeBytes: number;
+  sheetName: string;
+  existingRows: number;
+  maxId: number | null;
+  nextId: number;
+  hasIssueDateColumn: boolean;
+  issueDateColumnHeader: string | null;
+  issueDateColumnLetter: string | null;
+  willAddIssueDateColumn: boolean;
+  updatedAt: string;
+}
 
 export type StorageLike = Pick<Storage, "getItem" | "setItem" | "removeItem">;
 
@@ -444,14 +460,138 @@ export function clearBrowserLedger(storage?: StorageLike | null): void {
 }
 
 /**
- * Ob odjavi iz spletnega načina počisti izključno začasni seznam dokumentov
- * in binarne datoteke v IndexedDB. Trajnih nastavitev (`inpro_persistent_settings_v1`)
- * NIKOLI ne briše.
+ * Shrani samo lahke metapodatke povezanega Excela v `localStorage` (~300 B, NIKOLI binarne datoteke!)
+ * ter surove bajte `.xlsx` datoteke izključno v `IndexedDB`.
+ */
+export async function saveLinkedExcelInBrowser(
+  meta: Omit<PersistedLinkedExcelMeta, "updatedAt"> & { updatedAt?: string },
+  bytes: Uint8Array,
+  storage?: StorageLike | null
+): Promise<PersistedLinkedExcelMeta> {
+  const normalizedMeta: PersistedLinkedExcelMeta = {
+    fileName: meta.fileName,
+    fileSizeBytes: meta.fileSizeBytes || bytes.byteLength,
+    sheetName: meta.sheetName,
+    existingRows: meta.existingRows,
+    maxId: meta.maxId,
+    nextId: meta.nextId,
+    hasIssueDateColumn: Boolean(meta.hasIssueDateColumn),
+    issueDateColumnHeader: meta.issueDateColumnHeader ?? "DATUM DOKUMENTA",
+    issueDateColumnLetter: meta.issueDateColumnLetter ?? "P",
+    willAddIssueDateColumn: Boolean(meta.willAddIssueDateColumn),
+    updatedAt: meta.updatedAt ?? new Date().toISOString(),
+  };
+
+  await saveBrowserFileBytes(
+    LINKED_EXCEL_IDB_UID,
+    normalizedMeta.fileName,
+    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    bytes
+  );
+
+  const store = resolveStorage(storage);
+  if (store) {
+    try {
+      store.setItem(
+        LINKED_EXCEL_META_STORAGE_KEY,
+        JSON.stringify(normalizedMeta)
+      );
+    } catch {
+      // Prezri napako lokalne shrambe
+    }
+  }
+
+  return normalizedMeta;
+}
+
+export function readLinkedExcelMetaOnly(
+  storage?: StorageLike | null
+): PersistedLinkedExcelMeta | null {
+  const store = resolveStorage(storage);
+  if (!store) return null;
+  try {
+    const raw = store.getItem(LINKED_EXCEL_META_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<PersistedLinkedExcelMeta>;
+    if (
+      !parsed ||
+      typeof parsed.fileName !== "string" ||
+      typeof parsed.nextId !== "number"
+    ) {
+      return null;
+    }
+    return {
+      fileName: parsed.fileName,
+      fileSizeBytes:
+        typeof parsed.fileSizeBytes === "number" ? parsed.fileSizeBytes : 0,
+      sheetName:
+        typeof parsed.sheetName === "string" && parsed.sheetName
+          ? parsed.sheetName
+          : "List1",
+      existingRows:
+        typeof parsed.existingRows === "number" ? parsed.existingRows : 0,
+      maxId: typeof parsed.maxId === "number" ? parsed.maxId : null,
+      nextId: parsed.nextId,
+      hasIssueDateColumn: Boolean(parsed.hasIssueDateColumn),
+      issueDateColumnHeader: parsed.issueDateColumnHeader ?? "DATUM DOKUMENTA",
+      issueDateColumnLetter: parsed.issueDateColumnLetter ?? "P",
+      willAddIssueDateColumn: Boolean(parsed.willAddIssueDateColumn),
+      updatedAt:
+        typeof parsed.updatedAt === "string"
+          ? parsed.updatedAt
+          : new Date().toISOString(),
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function clearLinkedExcelMetaOnly(storage?: StorageLike | null): void {
+  const store = resolveStorage(storage);
+  if (!store) return;
+  try {
+    store.removeItem(LINKED_EXCEL_META_STORAGE_KEY);
+  } catch {
+    // Prezri napako brisanja
+  }
+}
+
+export async function loadLinkedExcelFromBrowser(
+  storage?: StorageLike | null
+): Promise<{ meta: PersistedLinkedExcelMeta; bytes: Uint8Array } | null> {
+  const meta = readLinkedExcelMetaOnly(storage);
+  if (!meta) return null;
+  const stored = await getBrowserFileBytes(LINKED_EXCEL_IDB_UID);
+  if (!stored || stored.bytes.byteLength === 0) {
+    clearLinkedExcelMetaOnly(storage);
+    return null;
+  }
+  return {
+    meta: {
+      ...meta,
+      fileSizeBytes: stored.bytes.byteLength,
+    },
+    bytes: stored.bytes,
+  };
+}
+
+export async function clearLinkedExcelFromBrowser(
+  storage?: StorageLike | null
+): Promise<void> {
+  clearLinkedExcelMetaOnly(storage);
+  await deleteBrowserFileBytes(LINKED_EXCEL_IDB_UID);
+}
+
+/**
+ * Ob odjavi iz spletnega načina počisti izključno začasni seznam dokumentov,
+ * metapodatke povezanega Excela in binarne datoteke v IndexedDB.
+ * Trajnih nastavitev (`inpro_persistent_settings_v1`) NIKOLI ne briše.
  */
 export async function clearBrowserTemporaryWorkspaceData(
   storage?: StorageLike | null
 ): Promise<void> {
   clearBrowserLedger(storage);
+  clearLinkedExcelMetaOnly(storage);
   await clearAllBrowserFileBytes();
 }
 

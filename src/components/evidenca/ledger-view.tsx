@@ -85,6 +85,8 @@ export function LedgerView() {
     geminiModel,
     linkedExcel,
     appendingToLinkedExcel,
+    excelOperationLabel,
+    exportDocumentsToLinkedExcel,
     appendConfirmedRowsToLinkedExcel,
     filenameRule,
     storageMode,
@@ -351,43 +353,41 @@ export function LedgerView() {
     setExportingExcel(true);
     try {
       const docsPayload = targetDocs.map((d) => d.metadata);
-      let response: Response;
-
       if (linkedExcel) {
-        const formData = new FormData();
-        formData.append("file", linkedExcel.file);
-        formData.append("documents", JSON.stringify(docsPayload));
-        if (activeFilenameOptions?.customTemplate) {
-          formData.append(
-            "filenameTemplate",
-            activeFilenameOptions.customTemplate
-          );
-          if (activeFilenameOptions.caseStyle) {
-            formData.append(
-              "filenameCaseStyle",
-              activeFilenameOptions.caseStyle
-            );
-          }
+        const res = await exportDocumentsToLinkedExcel(targetDocs);
+        if (!res.ok) {
+          throw new Error(res.error || "Dodajanje v obstoječi Excel ni uspelo.");
         }
-        response = await fetch("/api/export-excel", {
-          method: "POST",
-          body: formData,
-        });
-      } else {
-        response = await fetch("/api/export-excel", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            documents: docsPayload,
-            ...(activeFilenameOptions?.customTemplate
-              ? {
-                  filenameTemplate: activeFilenameOptions.customTemplate,
-                  filenameCaseStyle: activeFilenameOptions.caseStyle ?? "as_is",
-                }
-              : {}),
-          }),
-        });
+        if (res.warning) {
+          showToast({
+            title: "Prenesene nove vrstice (.xlsx)",
+            description: res.warning,
+            tone: "info",
+            durationMs: 7000,
+          });
+        } else {
+          showToast({
+            title: "Excel evidenca izvožena",
+            description: `${res.fileName || "Excel"} (${res.count ?? targetDocs.length} zapisov)`,
+            tone: "success",
+          });
+        }
+        return true;
       }
+
+      const response = await fetch("/api/export-excel", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          documents: docsPayload,
+          ...(activeFilenameOptions?.customTemplate
+            ? {
+                filenameTemplate: activeFilenameOptions.customTemplate,
+                filenameCaseStyle: activeFilenameOptions.caseStyle ?? "as_is",
+              }
+            : {}),
+        }),
+      });
 
       if (!response.ok) {
         const err = (await response.json().catch(() => ({}))) as {
@@ -400,10 +400,8 @@ export function LedgerView() {
       const today = new Date().toISOString().slice(0, 10);
       const disposition = response.headers.get("content-disposition") || "";
       const filenameMatch = /filename="([^"]+)"/i.exec(disposition);
-      const fallbackName = linkedExcel
-        ? `INPRO_GROUP_evidenca_posodobljeno_${today}.xlsx`
-        : `INPRO_GROUP_evidenca_${today}.xlsx`;
-      const filename = filenameMatch?.[1] || fallbackName;
+      const filename =
+        filenameMatch?.[1] || `INPRO_GROUP_evidenca_${today}.xlsx`;
       triggerBlobDownload(blob, filename);
       showToast({
         title: "Excel evidenca izvožena",
@@ -681,11 +679,20 @@ export function LedgerView() {
               if (linkedExcel) {
                 const res = await appendConfirmedRowsToLinkedExcel();
                 if (res.ok) {
-                  showToast({
-                    title: "Dodano v obstoječi Excel",
-                    description: `${res.count ?? 0} vrstic uspešno dopisanih.`,
-                    tone: "success",
-                  });
+                  if (res.warning) {
+                    showToast({
+                      title: "Prenesene nove vrstice (.xlsx)",
+                      description: res.warning,
+                      tone: "info",
+                      durationMs: 7000,
+                    });
+                  } else {
+                    showToast({
+                      title: "Dodano v obstoječi Excel",
+                      description: `${res.fileName || "Excel"} · ${res.count ?? 0} vrstic uspešno dopisanih.`,
+                      tone: "success",
+                    });
+                  }
                 } else if (res.error) {
                   showToast({
                     title: "Dodajanje v Excel ni uspelo",
@@ -702,7 +709,7 @@ export function LedgerView() {
             <FileSpreadsheet className="h-4 w-4" />
             <span>
               {exportingExcel || appendingToLinkedExcel
-                ? "Pripravljam Excel..."
+                ? excelOperationLabel || "Pripravljam Excel..."
                 : linkedExcel
                 ? "Dodaj podatke v obstoječi Excel"
                 : "Izvozi v Excel (.xlsx)"}

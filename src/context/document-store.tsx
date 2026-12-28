@@ -72,17 +72,26 @@ import { MAX_XLSX_SIZE_BYTES } from "@/lib/security/xlsx-validator";
 import type { AuthMode, StorageMode } from "@/lib/runtime-mode";
 import {
   clearBrowserTemporaryWorkspaceData,
+  clearLinkedExcelFromBrowser,
   deleteBrowserFileBytes,
   getBrowserFileBytes,
+  loadLinkedExcelFromBrowser,
   readBrowserLedger,
   readPersistentSettings,
   saveBrowserFileBytes,
   saveBrowserFilesBatch,
+  saveLinkedExcelInBrowser,
   writeBrowserLedger,
   writePersistentSettings,
   type BrowserLedgerRecord,
   type PersistentWorkspaceSettings,
 } from "@/lib/storage/browser-storage";
+import {
+  appendRowsToExistingExcelInBrowser,
+  formatExcelSizeMb,
+  readExistingExcelMetaInBrowser,
+  type AppendExcelMethod,
+} from "@/lib/client-excel";
 import {
   buildRenamedZipArchive,
   type ZipDocumentEntry,
@@ -148,8 +157,9 @@ export interface BulkConfirmState {
 }
 
 export interface LinkedExcelState {
-  file: File;
+  file: File | null;
   fileName: string;
+  fileSizeBytes: number;
   sheetName: string;
   existingRows: number;
   maxId: number | null;
@@ -289,10 +299,22 @@ interface DocumentStoreContextValue {
   importExistingExcel: (file: File) => Promise<number | null>;
   clearLinkedExcel: () => void;
   appendingToLinkedExcel: boolean;
+  excelOperationLabel: string | null;
+  exportDocumentsToLinkedExcel: (targetDocs?: WorkspaceDocument[]) => Promise<{
+    ok: boolean;
+    error?: string;
+    count?: number;
+    fileName?: string;
+    method?: AppendExcelMethod;
+    warning?: string;
+  }>;
   appendConfirmedRowsToLinkedExcel: () => Promise<{
     ok: boolean;
     error?: string;
     count?: number;
+    fileName?: string;
+    method?: AppendExcelMethod;
+    warning?: string;
   }>;
   batchReceiptDateIso: string;
   batchReceiptDateSlovenian: string;
@@ -470,6 +492,10 @@ export function DocumentStoreProvider({
   const [linkingExcel, setLinkingExcel] = useState<boolean>(false);
   const [linkedExcelError, setLinkedExcelError] = useState<string | null>(null);
   const [appendingToLinkedExcel, setAppendingToLinkedExcel] = useState(false);
+  const [excelOperationLabel, setExcelOperationLabel] = useState<string | null>(
+    null
+  );
+  const linkedExcelBytesRef = useRef<Uint8Array | null>(null);
   const [batchReceiptDateIso, setBatchReceiptDateIsoState] = useState<string>(
     () => getTodayIsoDate()
   );
@@ -861,6 +887,36 @@ export function DocumentStoreProvider({
     };
 
     const hydrateBrowserModeDocuments = () => {
+      void (async () => {
+        const storedExcel = await loadLinkedExcelFromBrowser();
+        if (cancelled || !storedExcel) return;
+        linkedExcelBytesRef.current = storedExcel.bytes;
+        const restoredFile = new File(
+          [storedExcel.bytes.slice()],
+          storedExcel.meta.fileName,
+          {
+            type: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+          }
+        );
+        const restoredNextId = Math.max(
+          nextIdRef.current,
+          storedExcel.meta.nextId
+        );
+        setLinkedExcel({
+          file: restoredFile,
+          fileName: storedExcel.meta.fileName,
+          fileSizeBytes: storedExcel.bytes.byteLength,
+          sheetName: storedExcel.meta.sheetName,
+          existingRows: storedExcel.meta.existingRows,
+          maxId: storedExcel.meta.maxId,
+          nextId: restoredNextId,
+          hasIssueDateColumn: storedExcel.meta.hasIssueDateColumn,
+          issueDateColumnHeader: storedExcel.meta.issueDateColumnHeader,
+          issueDateColumnLetter: storedExcel.meta.issueDateColumnLetter,
+          willAddIssueDateColumn: storedExcel.meta.willAddIssueDateColumn,
+        });
+      })();
+
       const ledger = readBrowserLedger();
       // V načinu `browser` nikoli ne znižaj ali prepiši `nextId` iz `inpro_persistent_settings_v1`;
       // povečaj ga samo, če v `ledger.documents` obstajajo dokumenti z višjim ID-jem.
@@ -1560,162 +1616,192 @@ export function DocumentStoreProvider({
   }, []);
 
   const clearLinkedExcel = useCallback(() => {
+    linkedExcelBytesRef.current = null;
     setLinkedExcel(null);
     setLinkedExcelError(null);
+    setExcelOperationLabel(null);
+    void clearLinkedExcelFromBrowser();
   }, []);
 
-  const appendConfirmedRowsToLinkedExcel = useCallback(async (): Promise<{
-    ok: boolean;
-    error?: string;
-    count?: number;
-  }> => {
-    const excel = linkedExcel;
-    if (!excel) {
-      return {
-        ok: false,
-        error: "Najprej naložite obstoječi Excel (.xlsx).",
-      };
-    }
-
-    const confirmed = allDocumentsRef.current.filter(
-      (doc) => doc.status === "confirmed"
-    );
-    if (confirmed.length === 0) {
-      return {
-        ok: false,
-        error: "Ni potrjenih dokumentov za dodajanje v Excel.",
-      };
-    }
-
-    setAppendingToLinkedExcel(true);
-    setLinkedExcelError(null);
-    try {
-      const formData = new FormData();
-      formData.append("file", excel.file);
-      formData.append(
-        "documents",
-        JSON.stringify(confirmed.map((doc) => doc.metadata))
-      );
-      const filenameOptions = getActiveFilenameOptions(filenameRuleRef.current);
-      if (filenameOptions?.customTemplate) {
-        formData.append("filenameTemplate", filenameOptions.customTemplate);
-        if (filenameOptions.caseStyle) {
-          formData.append("filenameCaseStyle", filenameOptions.caseStyle);
-        }
-      }
-
-      const response = await fetch("/api/export-excel", {
-        method: "POST",
-        body: formData,
-      });
-      if (!response.ok) {
-        const err = (await response.json().catch(() => ({}))) as {
-          error?: string;
+  const exportDocumentsToLinkedExcel = useCallback(
+    async (
+      targetDocs?: WorkspaceDocument[]
+    ): Promise<{
+      ok: boolean;
+      error?: string;
+      count?: number;
+      fileName?: string;
+      method?: AppendExcelMethod;
+      warning?: string;
+    }> => {
+      const excel = linkedExcel;
+      if (!excel) {
+        return {
+          ok: false,
+          error: "Najprej naložite obstoječi Excel (.xlsx).",
         };
-        throw new Error(err.error || "Dodajanje v obstoječi Excel ni uspelo.");
       }
 
-      const blob = await response.blob();
-      const today = new Date().toISOString().slice(0, 10);
-      const disposition = response.headers.get("content-disposition") || "";
-      const filenameMatch = /filename="([^"]+)"/i.exec(disposition);
-      const filename =
-        filenameMatch?.[1] || `INPRO_GROUP_evidenca_posodobljeno_${today}.xlsx`;
-      const url = URL.createObjectURL(blob);
-      const anchor = document.createElement("a");
-      anchor.href = url;
-      anchor.download = filename;
-      document.body.appendChild(anchor);
-      anchor.click();
-      anchor.remove();
-      setTimeout(() => URL.revokeObjectURL(url), 1000);
-      return { ok: true, count: confirmed.length };
-    } catch (err) {
-      const message =
-        err instanceof Error
-          ? err.message
-          : "Napaka pri dodajanju v obstoječi Excel.";
-      setLinkedExcelError(message);
-      return { ok: false, error: message };
-    } finally {
-      setAppendingToLinkedExcel(false);
-    }
-  }, [linkedExcel]);
+      const docsToAppend =
+        targetDocs ??
+        allDocumentsRef.current.filter((doc) => doc.status === "confirmed");
+      if (docsToAppend.length === 0) {
+        return {
+          ok: false,
+          error: "Ni potrjenih dokumentov za dodajanje v Excel.",
+        };
+      }
+
+      const rowWord =
+        docsToAppend.length === 1
+          ? "vrstico"
+          : docsToAppend.length === 2
+          ? "vrstici"
+          : docsToAppend.length === 3 || docsToAppend.length === 4
+          ? "vrstice"
+          : "vrstic";
+
+      setAppendingToLinkedExcel(true);
+      setLinkedExcelError(null);
+      setExcelOperationLabel(
+        `Dopisujem ${docsToAppend.length} ${rowWord} v obstoječi Excel (${formatExcelSizeMb(
+          excel.fileSizeBytes
+        )}) ...`
+      );
+
+      try {
+        let existingBytes = linkedExcelBytesRef.current;
+        if (!existingBytes && excel.file) {
+          existingBytes = await readFileBytesReliably(excel.file);
+          linkedExcelBytesRef.current = existingBytes;
+        }
+        if (!existingBytes) {
+          const fromIdb = await loadLinkedExcelFromBrowser();
+          if (fromIdb) {
+            existingBytes = fromIdb.bytes;
+            linkedExcelBytesRef.current = fromIdb.bytes;
+          }
+        }
+        if (!existingBytes || existingBytes.byteLength === 0) {
+          throw new Error(
+            "Izvorne vsebine povezanega Excela ni v pomnilniku. Prosimo, ponovno naložite obstoječi Excel (.xlsx)."
+          );
+        }
+
+        const filenameOptions = getActiveFilenameOptions(
+          filenameRuleRef.current
+        );
+        const result = await appendRowsToExistingExcelInBrowser({
+          existingBytes,
+          existingFileName: excel.fileName,
+          documents: docsToAppend.map((doc) => doc.metadata),
+          filenameOptions,
+          preferredSheetName: excel.sheetName,
+        });
+
+        const outBuffer = new ArrayBuffer(result.bytes.byteLength);
+        new Uint8Array(outBuffer).set(result.bytes);
+        const blob = new Blob([outBuffer], {
+          type: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        });
+        const url = URL.createObjectURL(blob);
+        const anchor = document.createElement("a");
+        anchor.href = url;
+        anchor.download = result.outputFileName;
+        document.body.appendChild(anchor);
+        anchor.click();
+        anchor.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 1500);
+
+        return {
+          ok: true,
+          count: result.addedCount,
+          fileName: result.outputFileName,
+          method: result.method,
+          warning: result.warning,
+        };
+      } catch (err) {
+        console.error(
+          "[document-store] Napaka pri dopisovanju v obstoječi Excel:",
+          err
+        );
+        const message =
+          err instanceof Error
+            ? err.message
+            : "Napaka pri dodajanju v obstoječi Excel.";
+        setLinkedExcelError(message);
+        return { ok: false, error: message };
+      } finally {
+        setAppendingToLinkedExcel(false);
+        setExcelOperationLabel(null);
+      }
+    },
+    [linkedExcel]
+  );
+
+  const appendConfirmedRowsToLinkedExcel = useCallback(async () => {
+    return exportDocumentsToLinkedExcel();
+  }, [exportDocumentsToLinkedExcel]);
 
   const importExistingExcel = useCallback(
     async (file: File): Promise<number | null> => {
       setLinkedExcelError(null);
 
-      if (!file.name.toLowerCase().endsWith(".xlsx")) {
-        setLinkedExcelError("Dovoljene so izključno datoteke s končnico .xlsx.");
-        return null;
-      }
       if (file.size === 0) {
         setLinkedExcelError("Naložena Excel datoteka je prazna.");
         return null;
       }
-      if (storageModeRef.current === "browser") {
-        const maxBrowserBytes = maxUploadMbRef.current * 1024 * 1024;
-        if (file.size > maxBrowserBytes) {
-          setLinkedExcelError(
-            `Excel datoteka presega spletno omejitev ${maxUploadMbRef.current} MB.`
-          );
-          return null;
-        }
-      }
       if (file.size > MAX_XLSX_SIZE_BYTES) {
         setLinkedExcelError(
-          "Excel datoteka presega največjo dovoljeno velikost 15 MB."
+          "Excel datoteka presega največjo dovoljeno velikost 50 MB."
         );
         return null;
       }
 
+      const sizeLabel = formatExcelSizeMb(file.size);
       setLinkingExcel(true);
+      setExcelOperationLabel(`Berem obstoječi Excel (${sizeLabel}) ...`);
       try {
-        const formData = new FormData();
-        formData.append("file", file);
+        const bytes = await readFileBytesReliably(file);
+        const meta = await readExistingExcelMetaInBrowser(bytes, file.name);
 
-        const response = await fetch("/api/import-excel-meta", {
-          method: "POST",
-          body: formData,
-        });
-
-        const payload = (await response.json().catch(() => ({}))) as {
-          error?: string;
-          fileName?: string;
-          sheetName?: string;
-          existingRows?: number;
-          maxId?: number | null;
-          nextId?: number;
-          hasIssueDateColumn?: boolean;
-          issueDateColumnHeader?: string | null;
-          issueDateColumnLetter?: string | null;
-          willAddIssueDateColumn?: boolean;
-        };
-
-        if (!response.ok || typeof payload.nextId !== "number") {
-          throw new Error(
-            payload.error || "Obstoječe Excel datoteke ni bilo mogoče prebrati."
-          );
-        }
-
-        const excelNextId = payload.nextId;
+        const excelNextId = meta.nextId;
         // Strogo pravilo: uvožen Excel lahko `nextId` samo poviša, nikoli zniža
         const effectiveNextId = Math.max(nextIdRef.current, excelNextId);
         const shouldBump = effectiveNextId > nextIdRef.current;
 
+        linkedExcelBytesRef.current = bytes;
+
         setLinkedExcel({
           file,
-          fileName: payload.fileName || file.name,
-          sheetName: payload.sheetName || "List1",
-          existingRows: payload.existingRows ?? 0,
-          maxId: payload.maxId ?? null,
+          fileName: meta.fileName,
+          fileSizeBytes: bytes.byteLength,
+          sheetName: meta.sheetName,
+          existingRows: meta.existingRows,
+          maxId: meta.maxId,
           nextId: effectiveNextId,
-          hasIssueDateColumn: Boolean(payload.hasIssueDateColumn),
-          issueDateColumnHeader: payload.issueDateColumnHeader ?? "DATUM DOKUMENTA",
-          issueDateColumnLetter: payload.issueDateColumnLetter ?? "P",
-          willAddIssueDateColumn: payload.willAddIssueDateColumn ?? true,
+          hasIssueDateColumn: meta.hasIssueDateColumn,
+          issueDateColumnHeader: meta.issueDateColumnHeader,
+          issueDateColumnLetter: meta.issueDateColumnLetter,
+          willAddIssueDateColumn: meta.willAddIssueDateColumn,
         });
+
+        // V IndexedDB shrani surove bajte, v localStorage pa izključno lahke metapodatke (~300 B)
+        void saveLinkedExcelInBrowser(
+          {
+            fileName: meta.fileName,
+            fileSizeBytes: bytes.byteLength,
+            sheetName: meta.sheetName,
+            existingRows: meta.existingRows,
+            maxId: meta.maxId,
+            nextId: effectiveNextId,
+            hasIssueDateColumn: meta.hasIssueDateColumn,
+            issueDateColumnHeader: meta.issueDateColumnHeader,
+            issueDateColumnLetter: meta.issueDateColumnLetter,
+            willAddIssueDateColumn: meta.willAddIssueDateColumn,
+          },
+          bytes
+        );
 
         let finalNextId = effectiveNextId;
         if (shouldBump) {
@@ -1753,19 +1839,32 @@ export function DocumentStoreProvider({
           }
         }
 
+        showToast({
+          title: "Obstoječi Excel povezan",
+          description: `${meta.fileName} (${sizeLabel}) · ${meta.existingRows} obstoječih vrstic · Naslednji ID: ${finalNextId}`,
+          tone: "success",
+        });
+
         return finalNextId;
       } catch (err) {
-        setLinkedExcelError(
+        console.error("[document-store] Napaka pri uvozu obstoječega Excela:", err);
+        const msg =
           err instanceof Error
             ? err.message
-            : "Napaka pri uvozu obstoječe Excel datoteke."
-        );
+            : "Napaka pri uvozu obstoječe Excel datoteke.";
+        setLinkedExcelError(msg);
+        showToast({
+          title: "Excela ni bilo mogoče prebrati",
+          description: msg,
+          tone: "error",
+        });
         return null;
       } finally {
         setLinkingExcel(false);
+        setExcelOperationLabel(null);
       }
     },
-    [persistSettingsSnapshot, syncBrowserLedger]
+    [persistSettingsSnapshot, showToast, syncBrowserLedger]
   );
 
   const syncQueueProgress = useCallback((active: boolean) => {
@@ -4123,6 +4222,9 @@ export function DocumentStoreProvider({
     urlsRef.current.clear();
     setAllDocuments([]);
     setSelectedUid(null);
+    linkedExcelBytesRef.current = null;
+    setLinkedExcel(null);
+    setLinkedExcelError(null);
     await clearBrowserTemporaryWorkspaceData();
   }, [persistSettingsSnapshot]);
 
@@ -4149,6 +4251,9 @@ export function DocumentStoreProvider({
 
       writeBrowserLedger([], preservedNextId);
       persistSettingsSnapshot({ nextId: preservedNextId }, { syncServer: false });
+      linkedExcelBytesRef.current = null;
+      setLinkedExcel(null);
+      setLinkedExcelError(null);
       await clearBrowserTemporaryWorkspaceData().then(() => {
         // V praznem ledgerju ohrani tudi `preservedNextId`
         writeBrowserLedger([], preservedNextId);
@@ -4297,6 +4402,8 @@ export function DocumentStoreProvider({
       importExistingExcel,
       clearLinkedExcel,
       appendingToLinkedExcel,
+      excelOperationLabel,
+      exportDocumentsToLinkedExcel,
       appendConfirmedRowsToLinkedExcel,
       batchReceiptDateIso,
       batchReceiptDateSlovenian,
@@ -4359,6 +4466,8 @@ export function DocumentStoreProvider({
       importExistingExcel,
       clearLinkedExcel,
       appendingToLinkedExcel,
+      excelOperationLabel,
+      exportDocumentsToLinkedExcel,
       appendConfirmedRowsToLinkedExcel,
       batchReceiptDateIso,
       batchReceiptDateSlovenian,
