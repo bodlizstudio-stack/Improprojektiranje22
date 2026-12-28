@@ -8,7 +8,7 @@ import {
   Settings,
 } from "lucide-react";
 import Link from "next/link";
-import { usePathname, useRouter } from "next/navigation";
+import { usePathname } from "next/navigation";
 import { useState } from "react";
 import { BrandLogo } from "@/components/brand-logo";
 import { SettingsModal } from "@/components/settings-modal";
@@ -17,7 +17,6 @@ import { useDocumentStore } from "@/context/document-store";
 
 export function AppHeader() {
   const pathname = usePathname();
-  const router = useRouter();
   const {
     aiInfo,
     aiUsage,
@@ -42,8 +41,7 @@ export function AppHeader() {
       await fetch("/api/auth/logout", { method: "POST" });
     } finally {
       setLogoutConfirmOpen(false);
-      router.push("/login");
-      router.refresh();
+      window.location.assign("/login");
     }
   };
 

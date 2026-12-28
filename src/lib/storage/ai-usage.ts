@@ -8,6 +8,7 @@ import {
   type AiUsageSnapshot,
 } from "@/lib/ai/types";
 import { isBrowserOnlyStorage } from "@/lib/runtime-mode";
+import { getLocalDataDir } from "./local-data-dir";
 
 export type { AiDailyUsage, AiUsageDayPoint, AiUsageSnapshot };
 
@@ -43,8 +44,7 @@ function withUsageLock<T>(fn: () => Promise<T>): Promise<T> {
 
 export function getAiUsageFilePath(customPath?: string): string {
   if (customPath) return path.resolve(customPath);
-  const dataDir = process.env.LOCAL_DATA_DIR?.trim() || path.join(process.cwd(), "data");
-  return path.join(path.resolve(dataDir), "ai-usage.json");
+  return path.join(getLocalDataDir(), "ai-usage.json");
 }
 
 export function getLocalDateKey(date = new Date()): string {

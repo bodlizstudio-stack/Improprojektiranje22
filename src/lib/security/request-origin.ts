@@ -4,6 +4,49 @@ function normalizeHost(value: string | null | undefined): string {
   return (value ?? "").split(",")[0]?.trim().toLowerCase() ?? "";
 }
 
+function splitHostPort(host: string): { hostname: string; port: string } {
+  if (host.startsWith("[")) {
+    const end = host.indexOf("]");
+    const hostname = end >= 0 ? host.slice(0, end + 1) : host;
+    const port = end >= 0 && host[end + 1] === ":" ? host.slice(end + 2) : "";
+    return { hostname, port };
+  }
+  const idx = host.lastIndexOf(":");
+  if (idx > 0 && host.indexOf(":") === idx) {
+    return { hostname: host.slice(0, idx), port: host.slice(idx + 1) };
+  }
+  return { hostname: host, port: "" };
+}
+
+function isLoopbackHostname(hostname: string): boolean {
+  return (
+    hostname === "localhost" ||
+    hostname === "127.0.0.1" ||
+    hostname === "::1" ||
+    hostname === "[::1]"
+  );
+}
+
+function hostsAreEquivalent(left: string, right: string): boolean {
+  if (!left || !right) return false;
+  if (left === right) return true;
+  const a = splitHostPort(left);
+  const b = splitHostPort(right);
+  return (
+    a.port === b.port &&
+    isLoopbackHostname(a.hostname) &&
+    isLoopbackHostname(b.hostname)
+  );
+}
+
+function hostIsAllowed(candidate: string, allowedHosts: Set<string>): boolean {
+  if (allowedHosts.has(candidate)) return true;
+  for (const allowed of allowedHosts) {
+    if (hostsAreEquivalent(candidate, allowed)) return true;
+  }
+  return false;
+}
+
 export function isMutationMethod(method: string): boolean {
   return MUTATION_METHODS.has(method.toUpperCase());
 }
@@ -31,7 +74,7 @@ export function isSameOriginMutationRequest(request: {
     return false;
   }
 
-  if (hostHeader && urlHost && hostHeader !== urlHost) {
+  if (hostHeader && urlHost && !hostsAreEquivalent(hostHeader, urlHost)) {
     return false;
   }
 
@@ -50,7 +93,7 @@ export function isSameOriginMutationRequest(request: {
   if (originHeader) {
     try {
       const originHost = new URL(originHeader).host.toLowerCase();
-      return allowedHosts.has(originHost);
+      return hostIsAllowed(originHost, allowedHosts);
     } catch {
       return false;
     }
@@ -60,7 +103,7 @@ export function isSameOriginMutationRequest(request: {
   if (refererHeader) {
     try {
       const refererHost = new URL(refererHeader).host.toLowerCase();
-      return allowedHosts.has(refererHost);
+      return hostIsAllowed(refererHost, allowedHosts);
     } catch {
       return false;
     }

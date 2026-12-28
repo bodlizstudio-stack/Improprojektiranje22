@@ -22,6 +22,7 @@ import { POST as extractRoutePost } from "../src/app/api/extract/route";
 import { NextRequest } from "next/server";
 import {
   allocateSequentialBulkIds,
+  resolvePersistentNextId,
   completeBatchTimer,
   computeBatchElapsedMs,
   findNextDocumentUidAfterConfirm,
@@ -85,8 +86,10 @@ import {
   computeDatumA,
   computeMesecObracuna,
   deduplicateServiceDescription,
+  CompanyOptionSchema,
   DEFAULT_COMPANIES,
   DEFAULT_FILENAME_RULE,
+  FilenameRuleConfigSchema,
   deriveDateFields,
   detectCurrencyFromText,
   DocumentMetadataSchema,
@@ -146,6 +149,8 @@ import { getClientIp } from "../src/lib/security/rate-limit";
 import { isSameOriginMutationRequest } from "../src/lib/security/request-origin";
 import {
   inspectZipArchiveLimits,
+  isUnsafeZipEntryPath,
+  ZIP_SLIP_ERROR_MESSAGE,
   ZipLimitError,
 } from "../src/lib/security/zip-guard";
 import {
@@ -163,6 +168,7 @@ import {
 import {
   archiveAndClearLocalLedger,
   deleteLocalDocument,
+  getLedgerFilePath,
   listLocalDocuments,
   readLedger,
   updateLocalDocument,
@@ -182,9 +188,12 @@ import {
   type StorageLike,
 } from "../src/lib/storage/browser-storage";
 import {
+  getLocalSettingsFilePath,
   readLocalServerSettings,
   writeLocalServerSettings,
 } from "../src/lib/storage/local-settings";
+import { getLocalDataDir } from "../src/lib/storage/local-data-dir";
+import { z } from "zod";
 import {
   LINKED_EXCEL_META_STORAGE_KEY,
   readLinkedExcelMetaOnly,
@@ -2629,6 +2638,32 @@ async function run() {
     (err: unknown) => err instanceof ZipLimitError
   );
 
+  // 29.c2 Zip Slip / path traversal mora arhiv v celoti zavrniti
+  assert.equal(isUnsafeZipEntryPath("../evil.pdf"), true);
+  assert.equal(isUnsafeZipEntryPath("..\\evil.pdf"), true);
+  assert.equal(isUnsafeZipEntryPath("%2e%2e/evil.pdf"), true);
+  assert.equal(isUnsafeZipEntryPath("mapa/../../etc/passwd"), true);
+  assert.equal(isUnsafeZipEntryPath("/absolutna/pot.pdf"), true);
+  assert.equal(isUnsafeZipEntryPath("mapa/racun.pdf"), false);
+  assert.equal(isUnsafeZipEntryPath("racun.pdf"), false);
+
+  const slipZip = new JSZip();
+  slipZip.file("../evil.pdf", Buffer.from("%PDF-1.4\n%slip"));
+  slipZip.file("ok.pdf", Buffer.from("%PDF-1.4\n%ok"));
+  const slipZipBytes = new Uint8Array(
+    await slipZip.generateAsync({ type: "nodebuffer" })
+  );
+  await assert.rejects(
+    () => expandZipArchiveDetailed(slipZipBytes),
+    (err: unknown) =>
+      err instanceof ZipLimitError && err.message === ZIP_SLIP_ERROR_MESSAGE
+  );
+  await assert.rejects(
+    () => inspectZipArchiveLimits(slipZipBytes),
+    (err: unknown) =>
+      err instanceof ZipLimitError && err.message === ZIP_SLIP_ERROR_MESSAGE
+  );
+
   // 29.d Zod meje (Prompt Injection / DoS)
   assert.equal(
     AiRawExtractionSchema.safeParse({ naslovnik: "A".repeat(201) }).success,
@@ -2718,6 +2753,18 @@ async function run() {
       nextUrl: { host: "improprojektiranje22.vercel.app" },
     }),
     false
+  );
+  assert.equal(
+    isSameOriginMutationRequest({
+      method: "POST",
+      headers: new Headers({
+        host: "127.0.0.1:7000",
+        origin: "http://127.0.0.1:7000",
+      }),
+      nextUrl: { host: "localhost:7000" },
+    }),
+    true,
+    "Lokalna zanka 127.0.0.1 in localhost na istem portu mora biti dovoljena"
   );
   assert.equal(
     isSameOriginMutationRequest({
@@ -3482,27 +3529,28 @@ async function run() {
 
     delete process.env.GEMINI_API_KEY;
     process.env.AI_PROVIDER = "mock";
-    let missingKeyMessage = "";
-    try {
-      await extractDocumentMetadata(
-        "",
-        "sken_brez_kljuca.pdf",
-        DEFAULT_COMPANIES,
-        visionPdfBytes,
-        undefined,
-        undefined,
-        true,
-        "application/pdf",
-        true
-      );
-    } catch (err) {
-      missingKeyMessage = err instanceof Error ? err.message : String(err);
-    }
-    assert.ok(
-      missingKeyMessage.includes("GEMINI_API_KEY"),
-      "Brez ključa mora skeniran PDF vrniti jasen razlog, ne mock opozorila"
+    const missingKeyResult = await extractDocumentMetadata(
+      "",
+      "sken_brez_kljuca.pdf",
+      DEFAULT_COMPANIES,
+      visionPdfBytes,
+      undefined,
+      undefined,
+      true,
+      "application/pdf",
+      true
     );
-    assert.equal(missingKeyMessage.includes("izbrisljivega besedila"), false);
+    assert.equal(missingKeyResult.provider, "manual");
+    assert.ok(
+      missingKeyResult.warnings.some((warning) => warning.includes("GEMINI_API_KEY")),
+      "Brez ključa mora skeniran PDF vrniti jasen razlog, ne 500"
+    );
+    assert.equal(
+      missingKeyResult.warnings.some((warning) =>
+        warning.includes("izbrisljivega besedila")
+      ),
+      false
+    );
   } finally {
     globalThis.fetch = originalFetch;
     if (previousAiProvider === undefined) delete process.env.AI_PROVIDER;
@@ -4812,6 +4860,223 @@ async function run() {
   assert.equal(primaryMeta36.existingRows, 2);
   assert.equal(primaryMeta36.maxId, 70952);
   assert.equal(primaryMeta36.nextId, 70953);
+
+  console.log(
+    "37. Preverjanje Zip Slip, trajnega nextId, LOCAL_DATA_DIR, JSON varnostne kopije in 15.000+ vrstic Excela..."
+  );
+
+  assert.equal(resolvePersistentNextId(70001, 70850, 70001), 70850);
+  assert.equal(resolvePersistentNextId(null, undefined, 70001), 70001);
+  assert.equal(resolvePersistentNextId(70850, 70901, 70852), 70901);
+
+  const prevDataDir37 = process.env.LOCAL_DATA_DIR;
+  const tmpDataDir37 = await fs.mkdtemp(path.join(os.tmpdir(), "inpro22-data-37-"));
+  try {
+    process.env.LOCAL_DATA_DIR = tmpDataDir37;
+    assert.equal(getLocalDataDir(), path.resolve(tmpDataDir37));
+    assert.equal(getLedgerFilePath(), path.join(path.resolve(tmpDataDir37), "evidenca.json"));
+    assert.equal(
+      getLocalSettingsFilePath(),
+      path.join(path.resolve(tmpDataDir37), "settings.json")
+    );
+  } finally {
+    if (prevDataDir37 === undefined) delete process.env.LOCAL_DATA_DIR;
+    else process.env.LOCAL_DATA_DIR = prevDataDir37;
+    await fs.rm(tmpDataDir37, { recursive: true, force: true }).catch(() => {});
+  }
+
+  const WorkspaceBackupSchema37 = z.object({
+    version: z.number().optional(),
+    exportedAt: z.string().optional(),
+    startingId: z.number().int().min(1).optional(),
+    nextId: z.number().int().min(1).optional(),
+    companies: z.array(CompanyOptionSchema).min(1).optional(),
+    geminiModel: z.string().optional(),
+    queueSpeed: z.enum(["auto", "fast", "free_safe"]).optional(),
+    filenameRule: FilenameRuleConfigSchema.optional(),
+    confirmedDocuments: z
+      .array(
+        z.object({
+          id: z.string().optional(),
+          originalFileName: z.string().min(1),
+          fileSizeBytes: z.number().nullable().optional(),
+          metadata: DocumentMetadataSchema,
+        })
+      )
+      .optional(),
+  });
+  const validBackup37 = WorkspaceBackupSchema37.safeParse({
+    version: 1,
+    nextId: 70850,
+    companies: [
+      ...DEFAULT_COMPANIES,
+      { code: "9", name: "TESTNO PODJETJE D.O.O.", aliases: ["TESTNO"] },
+    ],
+    geminiModel: "gemini-3.5-flash-lite",
+    queueSpeed: "auto",
+  });
+  assert.equal(validBackup37.success, true);
+  const invalidBackup37 = WorkspaceBackupSchema37.safeParse({
+    nextId: 0,
+    companies: [],
+  });
+  assert.equal(invalidBackup37.success, false);
+
+  const zip37 = new JSZip();
+  zip37.file(
+    "[Content_Types].xml",
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>` +
+      `<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">` +
+      `<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>` +
+      `<Default Extension="xml" ContentType="application/xml"/>` +
+      `<Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>` +
+      `<Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>` +
+      `<Override PartName="/xl/sharedStrings.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sharedStrings+xml"/>` +
+      `<Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>` +
+      `</Types>`
+  );
+  zip37.file(
+    "_rels/.rels",
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>` +
+      `<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">` +
+      `<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>` +
+      `</Relationships>`
+  );
+  zip37.file(
+    "xl/workbook.xml",
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>` +
+      `<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">` +
+      `<sheets><sheet name="Evidenca dokumentov" sheetId="1" r:id="rId1"/></sheets>` +
+      `</workbook>`
+  );
+  zip37.file(
+    "xl/_rels/workbook.xml.rels",
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>` +
+      `<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">` +
+      `<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>` +
+      `<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/sharedStrings" Target="sharedStrings.xml"/>` +
+      `<Relationship Id="rId3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>` +
+      `</Relationships>`
+  );
+  zip37.file(
+    "xl/styles.xml",
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>` +
+      `<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">` +
+      `<fonts count="1"><font><sz val="11"/><name val="Calibri"/></font></fonts>` +
+      `<fills count="1"><fill><patternFill patternType="none"/></fill></fills>` +
+      `<borders count="1"><border/></borders>` +
+      `<cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>` +
+      `<cellXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/></cellXfs>` +
+      `</styleSheet>`
+  );
+  const sharedList37: string[] = [
+    ...EXCEL_COLUMNS.map((c) => c.header),
+    "INPRO GROUP D.O.O.",
+    "P_RAČUN",
+    "TEST DOBAVITELJ D.O.O.",
+    "REDNO DELO Z DALJŠIM OPISOM ZA VEČJO DATOTEKO",
+  ];
+  zip37.file(
+    "xl/sharedStrings.xml",
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>` +
+      `<sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" count="${sharedList37.length}" uniqueCount="${sharedList37.length}">` +
+      sharedList37.map((s) => `<si><t>${s}</t></si>`).join("") +
+      `</sst>`
+  );
+  const rowChunks37: string[] = [];
+  rowChunks37.push(
+    `<row r="1">` +
+      EXCEL_COLUMNS.map(
+        (_, i) => `<c r="${excelColumnNumberToLetter(i + 1)}1" t="s"><v>${i}</v></c>`
+      ).join("") +
+      `</row>`
+  );
+  for (let i = 0; i < 15000; i += 1) {
+    const r = i + 2;
+    const idVal = 55901 + i;
+    rowChunks37.push(
+      `<row r="${r}">` +
+        `<c r="A${r}"><v>${idVal}</v></c>` +
+        `<c r="D${r}" t="s"><v>19</v></c>` +
+        `<c r="I${r}" t="s"><v>20</v></c>` +
+        `<c r="J${r}" t="s"><v>21</v></c>` +
+        `<c r="Q${r}" t="s"><v>18</v></c>` +
+        `</row>`
+    );
+  }
+  zip37.file(
+    "xl/worksheets/sheet1.xml",
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>` +
+      `<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">` +
+      `<dimension ref="A1:R15001"/>` +
+      `<sheetData>${rowChunks37.join("")}</sheetData>` +
+      `<autoFilter ref="A1:R15001"/>` +
+      `</worksheet>`
+  );
+  zip37.file("xl/media/pad.bin", Buffer.alloc(9 * 1024 * 1024, 7), {
+    compression: "STORE",
+  });
+  const largeXlsxBytes37 = await zip37.generateAsync({
+    type: "uint8array",
+    compression: "DEFLATE",
+  });
+  assert.ok(
+    largeXlsxBytes37.byteLength >= 9 * 1024 * 1024,
+    `Sintetični Excel mora biti vsaj 9 MB, dobil ${largeXlsxBytes37.byteLength}`
+  );
+  const parsedMeta37 = await readExistingExcelMetaInBrowser(
+    largeXlsxBytes37,
+    "evidenca_15000.xlsx"
+  );
+  assert.equal(parsedMeta37.existingRows, 15000);
+  assert.equal(parsedMeta37.maxId, 70900);
+  assert.equal(parsedMeta37.nextId, 70901);
+
+  const append37 = await appendRowsToExcelViaJsZipXml({
+    existingBytes: largeXlsxBytes37,
+    existingFileName: "evidenca_15000.xlsx",
+    documents: [
+      {
+        id: 70901,
+        datumA: "2026-12-20",
+        datumPrejema: "20.12.2026",
+        datumDokumenta: "18.12.2026",
+        mesecObracuna: "1.12.2026",
+        vrstaDokumenta: "P_RAČUN",
+        podjetje: "INPRO GROUP D.O.O.",
+        sifraPodjetja: "6",
+        stInterneFakture: "",
+        stDobaviteljeveFakture: "+cmd",
+        naslovnik: "TEST D.O.O.",
+        vrstaStoritve: "@SUM(1+1)",
+        neto: 10,
+        ddv: 2.2,
+        bruto: 12.2,
+        valuta: "EUR",
+        placano: "",
+        zalozenaSredstva: "",
+        fileExtension: ".pdf",
+      },
+    ],
+  });
+  const reRead37 = await readExistingExcelMetaInBrowser(
+    append37.bytes,
+    append37.outputFileName
+  );
+  assert.equal(reRead37.existingRows, 15001);
+  assert.equal(reRead37.maxId, 70901);
+  const checkWb37 = new ExcelJS.Workbook();
+  const arr37 = new ArrayBuffer(append37.bytes.byteLength);
+  new Uint8Array(arr37).set(append37.bytes);
+  await checkWb37.xlsx.load(arr37);
+  const sheet37 = checkWb37.worksheets[0]!;
+  assert.equal(sheet37.getRow(2).getCell(1).value, 55901);
+  assert.equal(sheet37.getRow(15002).getCell(1).value, 70901);
+  assert.equal(sheet37.getRow(15002).getCell(7).value, "'+cmd");
+  assert.equal(sheet37.getRow(15002).getCell(10).value, "'@SUM(1+1)");
+  const date37 = sheet37.getRow(15002).getCell(16).value;
+  assert.ok(date37 instanceof Date);
+  assert.equal(date37.toISOString().slice(0, 10), "2026-12-18");
 
   console.log("VSI TESTI OSNOVNE LOGIKE SO USPEŠNO OPRAVLJENI!");
 }

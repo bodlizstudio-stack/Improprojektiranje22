@@ -108,6 +108,7 @@ import { renderPdfPagesForVision } from "@/lib/pdf-vision-pages";
 import { useToast } from "@/context/toast-store";
 import {
   allocateSequentialBulkIds,
+  resolvePersistentNextId,
   completeBatchTimer,
   computeBatchElapsedMs,
   findNextDocumentUidAfterConfirm,
@@ -462,8 +463,14 @@ function evaluateDocumentStatus(
 
 export function DocumentStoreProvider({
   children,
+  initialStorageMode = "local",
+  initialAuthMode = "password",
+  initialMaxUploadMb = MAX_PDF_SIZE_MB,
 }: {
   children: React.ReactNode;
+  initialStorageMode?: StorageMode;
+  initialAuthMode?: AuthMode;
+  initialMaxUploadMb?: number;
 }) {
   const { showToast } = useToast();
   const [allDocuments, setAllDocuments] = useState<WorkspaceDocument[]>([]);
@@ -503,9 +510,9 @@ export function DocumentStoreProvider({
     useState<boolean>(true);
   const [userEmail, setUserEmail] = useState<string>("");
   const [archiveInfo, setArchiveInfo] = useState<ArchiveInfo | null>(null);
-  const [storageMode, setStorageMode] = useState<StorageMode>("local");
-  const [authMode, setAuthMode] = useState<AuthMode>("password");
-  const [maxUploadMb, setMaxUploadMb] = useState<number>(MAX_PDF_SIZE_MB);
+  const [storageMode, setStorageMode] = useState<StorageMode>(initialStorageMode);
+  const [authMode, setAuthMode] = useState<AuthMode>(initialAuthMode);
+  const [maxUploadMb, setMaxUploadMb] = useState<number>(initialMaxUploadMb);
   const [filenameRule, setFilenameRule] = useState<FilenameRuleConfig>(
     DEFAULT_FILENAME_RULE
   );
@@ -558,8 +565,8 @@ export function DocumentStoreProvider({
   const batchReceiptDateIsoRef = useRef<string>(batchReceiptDateIso);
   const useUniformBatchDateRef = useRef<boolean>(true);
   const filenameRuleRef = useRef<FilenameRuleConfig>(DEFAULT_FILENAME_RULE);
-  const storageModeRef = useRef<StorageMode>("local");
-  const maxUploadMbRef = useRef<number>(MAX_PDF_SIZE_MB);
+  const storageModeRef = useRef<StorageMode>(initialStorageMode);
+  const maxUploadMbRef = useRef<number>(initialMaxUploadMb);
   const hasHydratedSettingsRef = useRef<boolean>(false);
 
   const persistSettingsSnapshot = useCallback(
@@ -751,7 +758,10 @@ export function DocumentStoreProvider({
 
           if (settingsRes?.exists && settingsRes.settings) {
             const srv = settingsRes.settings;
-            const resolvedNextId = Math.max(
+            // Nikoli ne znižaj `nextId`: odjemalec (localStorage) ima prednost, če je višji od strežnika.
+            const resolvedNextId = resolvePersistentNextId(
+              nextIdRef.current,
+              persistedNextIdRef.current,
               srv.nextId,
               maxConfirmedDocId >= 1 ? maxConfirmedDocId + 1 : 0
             );
@@ -760,10 +770,25 @@ export function DocumentStoreProvider({
             setStartingId(resolvedNextId);
             setNextId(resolvedNextId);
 
-            if (Array.isArray(srv.companies) && srv.companies.length > 0) {
-              const sanitized = sanitizeCompaniesRegistry(srv.companies);
-              companiesRef.current = sanitized;
-              setCompanies(sanitized);
+            const clientCompanies = companiesRef.current;
+            const serverCompanies =
+              Array.isArray(srv.companies) && srv.companies.length > 0
+                ? sanitizeCompaniesRegistry(srv.companies)
+                : [];
+            const mergedCompanies = sanitizeCompaniesRegistry([
+              ...serverCompanies,
+              ...clientCompanies.filter(
+                (clientCompany) =>
+                  !serverCompanies.some(
+                    (serverCompany) =>
+                      serverCompany.code.trim().toUpperCase() ===
+                      clientCompany.code.trim().toUpperCase()
+                  )
+              ),
+            ]);
+            if (mergedCompanies.length > 0) {
+              companiesRef.current = mergedCompanies;
+              setCompanies(mergedCompanies);
             }
             if (isAllowedGeminiModel(srv.geminiModel)) {
               geminiModelRef.current = srv.geminiModel;
@@ -790,15 +815,16 @@ export function DocumentStoreProvider({
                 queueSpeed: queueSpeedRef.current,
                 namingRule: filenameRuleRef.current,
               },
-              { syncServer: false }
+              { syncServer: resolvedNextId > srv.nextId }
             );
           } else {
             const serverLedgerNext =
               typeof data?.nextId === "number" && data.nextId >= 1
                 ? data.nextId
                 : 0;
-            const resolvedNextId = Math.max(
+            const resolvedNextId = resolvePersistentNextId(
               nextIdRef.current,
+              persistedNextIdRef.current,
               serverLedgerNext,
               maxConfirmedDocId >= 1 ? maxConfirmedDocId + 1 : 0
             );

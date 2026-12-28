@@ -1,8 +1,10 @@
 import JSZip from "jszip";
 import {
   inspectZipArchiveLimits,
+  isUnsafeZipEntryPath,
   MAX_ZIP_TOTAL_UNCOMPRESSED_BYTES,
   readZipEntryBytesSafe,
+  ZIP_SLIP_ERROR_MESSAGE,
   ZipLimitError,
 } from "@/lib/security/zip-guard";
 
@@ -100,6 +102,9 @@ export async function expandZipArchiveDetailed(
 
   for (const entry of Object.values(zip.files)) {
     if (entry.dir) continue;
+    if (isUnsafeZipEntryPath(entry.name)) {
+      throw new ZipLimitError(ZIP_SLIP_ERROR_MESSAGE);
+    }
     const normalized = entry.name.replace(/\\/g, "/");
     if (
       normalized.startsWith("__MACOSX/") ||

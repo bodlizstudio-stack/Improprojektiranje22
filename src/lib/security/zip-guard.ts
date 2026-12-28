@@ -11,6 +11,47 @@ export class ZipLimitError extends Error {
   }
 }
 
+export const ZIP_SLIP_ERROR_MESSAGE =
+  "ZIP arhiv vsebuje neveljavno pot (Zip Slip, npr. ../) in je bil zavrnjen.";
+
+function decodeZipEntryName(raw: string): string {
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    return raw;
+  }
+}
+
+/**
+ * Zazna Zip Slip / path traversal v imenu vnosa (`../`, `..\`, `%2e%2e`, `%5c`, absolutne poti).
+ */
+export function isUnsafeZipEntryPath(entryName: string): boolean {
+  const variants = [entryName, decodeZipEntryName(entryName)];
+  for (const variant of variants) {
+    const normalized = variant
+      .replace(/%5c/gi, "/")
+      .replace(/%2f/gi, "/")
+      .replace(/\\/g, "/");
+    if (
+      normalized.startsWith("/") ||
+      normalized.startsWith("//") ||
+      /^[a-zA-Z]:/.test(normalized)
+    ) {
+      return true;
+    }
+    const parts = normalized.split("/");
+    if (
+      parts.some((part) => {
+        const trimmed = part.trim();
+        return trimmed === ".." || trimmed === "." || trimmed === "%2e%2e";
+      })
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
 export interface ZipInspectOptions {
   maxEntries?: number;
   maxEntryBytes?: number;
@@ -50,6 +91,9 @@ export async function inspectZipArchiveLimits(
 
   let declaredTotal = 0;
   for (const entry of allEntries) {
+    if (isUnsafeZipEntryPath(entry.name)) {
+      throw new ZipLimitError(ZIP_SLIP_ERROR_MESSAGE);
+    }
     if (entry.dir) continue;
     const declaredSize = getReportedUncompressedSize(entry);
     if (declaredSize > maxEntryBytes) {

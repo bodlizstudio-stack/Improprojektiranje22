@@ -4,6 +4,7 @@ import {
   parseSlovenianDateParts,
   sanitizeFilenameSegment,
 } from "@/lib/schemas/document";
+import { getLocalDataDir } from "./local-data-dir";
 
 export interface ArchiveRuntimeInfo {
   configuredValue: string;
@@ -39,7 +40,7 @@ export function getArchiveRuntimeInfo(): ArchiveRuntimeInfo {
   const isCustomDriveDir = Boolean(
     driveVal && path.resolve(process.cwd(), driveVal) !== defaultLocalPath
   );
-  const ledgerPath = path.resolve(process.cwd(), "data", "evidenca.json");
+  const ledgerPath = path.join(getLocalDataDir(), "evidenca.json");
 
   return {
     configuredValue,

@@ -107,9 +107,18 @@ export async function extractDocumentMetadata(
     runtime.mode === "gemini" || (geminiKeyPresent && needsVision);
 
   if (needsVision && !geminiKeyPresent) {
-    throw new Error(
-      "GEMINI_API_KEY ni nastavljen na strežniku. Skeniranih PDF-jev, slik in rokopisa ni mogoče vizualno prebrati."
+    // Brez ključa ne smemo vreči 500: čakalna vrsta mora nadaljevati, uporabnik pa
+    // dobi jasen razlog in ročni vnos. Lažnega opozorila o nečitljivem PDF-ju ni.
+    const fallback = extractWithMockAdapter({ text, fileName, companies });
+    fallback.warnings = fallback.warnings.filter(
+      (warning) => !warning.includes("izbrisljivega besedila")
     );
+    fallback.warnings.unshift(
+      "GEMINI_API_KEY ni nastavljen na strežniku. Skeniranih PDF-jev, slik in rokopisa ni mogoče vizualno prebrati. Vnesite podatke ročno."
+    );
+    fallback.provider = "manual";
+    fallback.providerLabel = "Ročni vnos (manjka GEMINI_API_KEY)";
+    return fallback;
   }
 
   if (!shouldUseGemini && runtime.mode !== "gemini" && !isImageInput && text.trim().length < 15) {

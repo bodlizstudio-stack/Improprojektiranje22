@@ -243,6 +243,26 @@ export function migrateWorkspaceQueueSpeed(
  * Deterministično dodeli zaporedne, strogo naraščajoče in nepodvojene ID-je
  * za celoten bulk izbor dokumentov brez trkov z obstoječimi dokumenti.
  */
+/**
+ * Izbere najvišji veljavni `nextId`. Nikoli ne dovoli tihega znižanja na privzetih 70001,
+ * kadar ima odjemalec, strežnik ali evidenca že višjo vrednost.
+ */
+export function resolvePersistentNextId(
+  ...candidates: Array<number | null | undefined>
+): number {
+  let resolved = 1;
+  for (const candidate of candidates) {
+    if (
+      typeof candidate === "number" &&
+      Number.isInteger(candidate) &&
+      candidate >= 1
+    ) {
+      resolved = Math.max(resolved, candidate);
+    }
+  }
+  return resolved;
+}
+
 export function allocateSequentialBulkIds(
   startNextId: number,
   existingIds: Iterable<number>,

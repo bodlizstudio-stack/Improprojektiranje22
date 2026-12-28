@@ -20,6 +20,7 @@ import {
   DEFAULT_STARTING_ID,
   type PersistentWorkspaceSettings,
 } from "./browser-storage";
+import { getLocalDataDir } from "./local-data-dir";
 import { readLedger, setLocalLedgerNextId } from "./local-ledger";
 
 let settingsQueue: Promise<unknown> = Promise.resolve();
@@ -35,7 +36,7 @@ function withSettingsLock<T>(fn: () => Promise<T>): Promise<T> {
 
 export function getLocalSettingsFilePath(customPath?: string): string {
   if (customPath) return path.resolve(customPath);
-  return path.resolve(process.cwd(), "data", "settings.json");
+  return path.join(getLocalDataDir(), "settings.json");
 }
 
 function createDefaults(): PersistentWorkspaceSettings {

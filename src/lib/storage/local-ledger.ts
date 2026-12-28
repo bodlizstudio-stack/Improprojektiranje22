@@ -7,6 +7,7 @@ import {
   type ValutaDokumenta,
 } from "@/lib/schemas/document";
 import { extractSafeFileExtension } from "@/lib/security/pdf-validator";
+import { getLocalDataDir } from "./local-data-dir";
 
 export interface LocalDocumentRecord {
   id: string;
@@ -63,7 +64,7 @@ function withLedgerLock<T>(fn: () => Promise<T>): Promise<T> {
 
 export function getLedgerFilePath(customPath?: string): string {
   if (customPath) return path.resolve(customPath);
-  return path.resolve(process.cwd(), "data", "evidenca.json");
+  return path.join(getLocalDataDir(), "evidenca.json");
 }
 
 function createEmptyLedger(): LocalLedgerFile {
