@@ -13,7 +13,7 @@ import {
   CompanyOptionSchema,
   DEFAULT_COMPANIES,
   MAIN_COMPANY_CODE,
-  migrateCompaniesRegistry,
+  sanitizeCompaniesRegistry,
   type CompanyOption,
 } from "@/lib/schemas/document";
 import {
@@ -48,16 +48,31 @@ const VisionImageJsonSchema = z.object({
 });
 
 const ClientExtractPayloadSchema = z.object({
-  fileName: z.string().trim().min(1).max(260),
+  fileName: z.preprocess(
+    (val) => (typeof val === "string" ? val.trim().slice(0, 260) : val),
+    z.string().trim().min(1).max(260)
+  ),
   originalSizeBytes: z.number().int().min(0),
   companies: CompaniesArraySchema.optional(),
   model: z.string().trim().optional(),
-  customInstruction: z.string().max(500).optional(),
+  customInstruction: z.preprocess(
+    (val) => (typeof val === "string" ? val.slice(0, 500) : val),
+    z.string().max(500).optional()
+  ),
   allowRetry429: z.boolean().optional(),
   forceVision: z.boolean().optional(),
   handwritingMode: z.boolean().optional(),
-  clientExtractedText: z.string().max(MAX_CLIENT_EXTRACTED_TEXT_CHARS).optional(),
-  clientManualWarning: z.string().max(500).optional(),
+  clientExtractedText: z.preprocess(
+    (val) =>
+      typeof val === "string"
+        ? val.replace(/\r\n/g, "\n").slice(0, MAX_CLIENT_EXTRACTED_TEXT_CHARS)
+        : val,
+    z.string().max(MAX_CLIENT_EXTRACTED_TEXT_CHARS).optional()
+  ),
+  clientManualWarning: z.preprocess(
+    (val) => (typeof val === "string" ? val.slice(0, 500) : val),
+    z.string().max(500).optional()
+  ),
   visionImages: z.array(VisionImageJsonSchema).max(5).optional(),
 });
 
@@ -159,7 +174,7 @@ function buildManualResponse(
 
 function resolveCompanies(rawList: CompanyOption[] | undefined): CompanyOption[] {
   if (rawList && rawList.length > 0) {
-    return migrateCompaniesRegistry(rawList).companies;
+    return sanitizeCompaniesRegistry(rawList);
   }
   return DEFAULT_COMPANIES;
 }

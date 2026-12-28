@@ -112,6 +112,19 @@ export function findHeaderColumnNumber(
   return found;
 }
 
+const SIFRA_HEADER_PATTERNS = new Set([
+  "sifra",
+  "sifra podjetja",
+  "sifra pod",
+  "sif podjetja",
+]);
+
+const PODJETJE_HEADER_PATTERNS = new Set([
+  "podjetje",
+  "naziv podjetja",
+  "ime podjetja",
+]);
+
 export function findStandardHeaderColumnNumber(
   sheet: ExcelJS.Worksheet,
   header: string,
@@ -122,6 +135,16 @@ export function findStandardHeaderColumnNumber(
   }
   if (key === "zalozena") {
     return findHeaderColumnNumber(sheet, isZalozenaHeader);
+  }
+  if (key === "sifra") {
+    return findHeaderColumnNumber(sheet, (value) =>
+      SIFRA_HEADER_PATTERNS.has(normalizeHeaderLabel(value))
+    );
+  }
+  if (key === "podjetje") {
+    return findHeaderColumnNumber(sheet, (value) =>
+      PODJETJE_HEADER_PATTERNS.has(normalizeHeaderLabel(value))
+    );
   }
   const expected = normalizeHeaderLabel(header);
   return findHeaderColumnNumber(
@@ -493,14 +516,16 @@ export function buildDocumentRowValues(
   const mesecObracuna =
     computeMesecObracuna(doc.datumPrejema) || doc.mesecObracuna;
 
+  const trimmedSifra = (doc.sifraPodjetja ?? "").trim();
+
   return [
     doc.id,
     datumAUtil,
     sanitizeExcelCellText(doc.datumPrejema),
     sanitizeExcelCellText(doc.vrstaDokumenta),
-    Number.isFinite(Number(doc.sifraPodjetja))
-      ? Number(doc.sifraPodjetja)
-      : sanitizeExcelCellText(doc.sifraPodjetja),
+    /^[1-9]\d*$/.test(trimmedSifra)
+      ? Number(trimmedSifra)
+      : sanitizeExcelCellText(trimmedSifra),
     sanitizeExcelCellText(doc.stInterneFakture || ""),
     sanitizeExcelCellText(doc.stDobaviteljeveFakture || ""),
     sanitizeExcelCellText(mesecObracuna),

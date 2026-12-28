@@ -51,6 +51,7 @@ import {
   normalizeCurrencyCode,
   OWN_COMPANY_RECIPIENT_WARNING,
   replaceUnderscoresWithSpaces,
+  sanitizeCompaniesRegistry,
   type CompanyOption,
   type DocumentMetadata,
   type FilenameRuleConfig,
@@ -199,12 +200,15 @@ export interface ArchiveClearResponse {
   error?: string;
 }
 
+const COMPANIES_MIGRATION_VERSION = 2;
+
 interface SettingsState {
   startingId: number;
   companies: CompanyOption[];
   geminiModel: AllowedGeminiModel;
   queueSpeed: QueueSpeedMode;
   queueSpeedMigrationVersion?: number;
+  companiesMigrationVersion?: number;
 }
 
 const SETTINGS_STORAGE_KEY = "inpro22_workspace_settings_v1";
@@ -573,13 +577,22 @@ export function DocumentStoreProvider({
         }
         let nextCompanies = companiesRef.current;
         let companiesMigrated = false;
+        let needsCompaniesVersionSave = false;
         if (Array.isArray(parsed.companies) && parsed.companies.length > 0) {
-          const { companies: migratedCompanies, migrated } =
-            migrateCompaniesRegistry(parsed.companies);
-          nextCompanies = migratedCompanies;
-          companiesMigrated = migrated;
-          setCompanies(migratedCompanies);
-          companiesRef.current = migratedCompanies;
+          if (parsed.companiesMigrationVersion === COMPANIES_MIGRATION_VERSION) {
+            const sanitizedCompanies = sanitizeCompaniesRegistry(parsed.companies);
+            nextCompanies = sanitizedCompanies;
+            setCompanies(sanitizedCompanies);
+            companiesRef.current = sanitizedCompanies;
+          } else {
+            const { companies: migratedCompanies, migrated } =
+              migrateCompaniesRegistry(parsed.companies);
+            nextCompanies = migratedCompanies;
+            companiesMigrated = migrated;
+            needsCompaniesVersionSave = true;
+            setCompanies(migratedCompanies);
+            companiesRef.current = migratedCompanies;
+          }
         }
         if (
           typeof parsed.geminiModel === "string" &&
@@ -618,7 +631,7 @@ export function DocumentStoreProvider({
             })
           );
         }
-        if (companiesMigrated || speedMigrated) {
+        if (companiesMigrated || speedMigrated || needsCompaniesVersionSave) {
           try {
             localStorage.setItem(
               SETTINGS_STORAGE_KEY,
@@ -627,6 +640,7 @@ export function DocumentStoreProvider({
                 companies: nextCompanies,
                 queueSpeed: resolvedSpeed,
                 queueSpeedMigrationVersion: QUEUE_SPEED_MIGRATION_VERSION,
+                companiesMigrationVersion: COMPANIES_MIGRATION_VERSION,
               })
             );
           } catch {
@@ -995,7 +1009,7 @@ export function DocumentStoreProvider({
 
   const updateSettings = useCallback(
     (next: SettingsState) => {
-      const normalizedCompanies = migrateCompaniesRegistry(next.companies).companies;
+      const normalizedCompanies = sanitizeCompaniesRegistry(next.companies);
       const safeNextId =
         Number.isInteger(next.startingId) && next.startingId >= 1
           ? next.startingId
@@ -1008,6 +1022,31 @@ export function DocumentStoreProvider({
 
       setCompanies(normalizedCompanies);
       companiesRef.current = normalizedCompanies;
+
+      // Uskladi šifre na nepotrjenih dokumentih na Delovni mizi
+      setAllDocuments((prev) =>
+        prev.map((doc) => {
+          if (doc.archivedOffDesk || doc.status === "confirmed") return doc;
+          const matchedByName = normalizedCompanies.find(
+            (c) =>
+              c.name.trim().toUpperCase() ===
+              doc.metadata.podjetje.trim().toUpperCase()
+          );
+          if (
+            matchedByName &&
+            matchedByName.code !== doc.metadata.sifraPodjetja
+          ) {
+            return {
+              ...doc,
+              metadata: {
+                ...doc.metadata,
+                sifraPodjetja: matchedByName.code,
+              },
+            };
+          }
+          return doc;
+        })
+      );
 
       setGeminiModel(next.geminiModel);
       geminiModelRef.current = next.geminiModel;
@@ -1035,6 +1074,7 @@ export function DocumentStoreProvider({
             geminiModel: next.geminiModel,
             queueSpeed: next.queueSpeed,
             queueSpeedMigrationVersion: QUEUE_SPEED_MIGRATION_VERSION,
+            companiesMigrationVersion: COMPANIES_MIGRATION_VERSION,
           })
         );
       } catch {
@@ -1068,10 +1108,34 @@ export function DocumentStoreProvider({
 
   const updateCompaniesRegistry = useCallback(
     (nextCompanies: CompanyOption[]) => {
-      const normalizedCompanies =
-        migrateCompaniesRegistry(nextCompanies).companies;
+      const normalizedCompanies = sanitizeCompaniesRegistry(nextCompanies);
       setCompanies(normalizedCompanies);
       companiesRef.current = normalizedCompanies;
+
+      setAllDocuments((prev) =>
+        prev.map((doc) => {
+          if (doc.archivedOffDesk || doc.status === "confirmed") return doc;
+          const matchedByName = normalizedCompanies.find(
+            (c) =>
+              c.name.trim().toUpperCase() ===
+              doc.metadata.podjetje.trim().toUpperCase()
+          );
+          if (
+            matchedByName &&
+            matchedByName.code !== doc.metadata.sifraPodjetja
+          ) {
+            return {
+              ...doc,
+              metadata: {
+                ...doc.metadata,
+                sifraPodjetja: matchedByName.code,
+              },
+            };
+          }
+          return doc;
+        })
+      );
+
       try {
         localStorage.setItem(
           SETTINGS_STORAGE_KEY,
@@ -1081,6 +1145,7 @@ export function DocumentStoreProvider({
             geminiModel: geminiModelRef.current,
             queueSpeed: queueSpeedRef.current,
             queueSpeedMigrationVersion: QUEUE_SPEED_MIGRATION_VERSION,
+            companiesMigrationVersion: COMPANIES_MIGRATION_VERSION,
           })
         );
       } catch {
@@ -1107,7 +1172,7 @@ export function DocumentStoreProvider({
     }): { ok: boolean; importedDocs: number } => {
       const resolvedCompanies =
         Array.isArray(payload.companies) && payload.companies.length > 0
-          ? migrateCompaniesRegistry(payload.companies).companies
+          ? sanitizeCompaniesRegistry(payload.companies)
           : companiesRef.current;
       const resolvedModel =
         payload.geminiModel && isAllowedGeminiModel(payload.geminiModel)
@@ -2764,10 +2829,28 @@ export function DocumentStoreProvider({
             nextMeta.mesecObracuna = computeMesecObracuna(patch.datumPrejema);
           }
 
-          if (patch.podjetje !== undefined) {
-            const matched = companies.find((c) => c.name === patch.podjetje);
+          if (patch.podjetje !== undefined && patch.sifraPodjetja === undefined) {
+            const matched = companiesRef.current.find(
+              (c) =>
+                c.name.trim().toUpperCase() ===
+                patch.podjetje!.trim().toUpperCase()
+            );
             if (matched) {
               nextMeta.sifraPodjetja = matched.code;
+            }
+          } else if (
+            patch.sifraPodjetja !== undefined &&
+            patch.podjetje === undefined
+          ) {
+            nextMeta.sifraPodjetja = patch.sifraPodjetja;
+            const trimmedCode = patch.sifraPodjetja.trim().toUpperCase();
+            if (trimmedCode) {
+              const matchedByCode = companiesRef.current.find(
+                (c) => c.code.trim().toUpperCase() === trimmedCode
+              );
+              if (matchedByCode) {
+                nextMeta.podjetje = matchedByCode.name;
+              }
             }
           }
 
@@ -3207,7 +3290,8 @@ export function DocumentStoreProvider({
         (c) => c.name.toUpperCase() === nextMetadata.podjetje.trim().toUpperCase()
       );
       const resolvedPodjetje = matchedCompany?.name ?? nextMetadata.podjetje.trim();
-      const resolvedSifra = matchedCompany?.code ?? nextMetadata.sifraPodjetja.trim();
+      const explicitSifra = nextMetadata.sifraPodjetja.trim();
+      const resolvedSifra = explicitSifra || matchedCompany?.code || MAIN_COMPANY_CODE;
 
       const invoiceDoc = isInvoiceType(nextMetadata.vrstaDokumenta);
       const cleanDob = invoiceDoc ? nextMetadata.stDobaviteljeveFakture.trim() : "";

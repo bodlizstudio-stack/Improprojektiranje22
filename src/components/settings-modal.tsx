@@ -137,18 +137,21 @@ export function SettingsModal({
   const [ruleModalOpen, setRuleModalOpen] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const importInputRef = useRef<HTMLInputElement | null>(null);
+  const wasOpenRef = useRef(false);
 
   useEffect(() => {
-    if (!open) return;
-    setDraftNextId(String(nextId || startingId));
-    setDraftCompanies(companies);
-    setDraftGeminiModel(geminiModel);
-    setDraftQueueSpeed(queueSpeed);
-    setNewCode("");
-    setNewName("");
-    setNewAliases("");
-    setEditingCode(null);
-    setError(null);
+    if (open && !wasOpenRef.current) {
+      setDraftNextId(String(nextId || startingId));
+      setDraftCompanies(companies);
+      setDraftGeminiModel(geminiModel);
+      setDraftQueueSpeed(queueSpeed);
+      setNewCode("");
+      setNewName("");
+      setNewAliases("");
+      setEditingCode(null);
+      setError(null);
+    }
+    wasOpenRef.current = open;
   }, [open, nextId, startingId, companies, geminiModel, queueSpeed]);
 
   useEffect(() => {
@@ -206,20 +209,18 @@ export function SettingsModal({
 
   const handleConfirmEditCompany = (originalCode: string) => {
     setError(null);
-    const isProtected = PROTECTED_COMPANY_CODES.has(originalCode);
-    const targetCode = isProtected ? originalCode : editCodeValue.trim();
-    const originalEntry = draftCompanies.find((c) => c.code === originalCode);
-    const targetName = isProtected
-      ? originalEntry?.name ?? editNameValue.trim().toUpperCase()
-      : editNameValue.trim().toUpperCase();
+    const targetCode = editCodeValue.trim();
+    const targetName = editNameValue.trim().toUpperCase();
 
     if (!targetCode || !targetName) {
       setError("Šifra in uradni naziv podjetja ne smeta biti prazna.");
       return;
     }
     if (
-      targetCode !== originalCode &&
-      draftCompanies.some((c) => c.code === targetCode)
+      targetCode.toUpperCase() !== originalCode.toUpperCase() &&
+      draftCompanies.some(
+        (c) => c.code.trim().toUpperCase() === targetCode.toUpperCase()
+      )
     ) {
       setError(`Podjetje s šifro ${targetCode} že obstaja.`);
       return;
@@ -394,10 +395,44 @@ export function SettingsModal({
     }
 
     let finalCompanies = [...draftCompanies];
+
+    // Samodejno potrdi morebitno odprto vrstično urejanje šifre/naziva/vzdevkov
+    if (editingCode !== null) {
+      const targetCode = editCodeValue.trim();
+      const targetName = editNameValue.trim().toUpperCase();
+      if (!targetCode || !targetName) {
+        setError("Šifra in uradni naziv urejenega podjetja ne smeta biti prazna.");
+        return;
+      }
+      if (
+        targetCode.toUpperCase() !== editingCode.toUpperCase() &&
+        finalCompanies.some(
+          (c) => c.code.trim().toUpperCase() === targetCode.toUpperCase()
+        )
+      ) {
+        setError(`Podjetje s šifro ${targetCode} že obstaja.`);
+        return;
+      }
+      finalCompanies = finalCompanies.map((c) =>
+        c.code === editingCode
+          ? {
+              code: targetCode,
+              name: targetName,
+              aliases: parseAliasesInput(editAliasesValue),
+            }
+          : c
+      );
+      setEditingCode(null);
+    }
+
     if (newCode.trim() && newName.trim()) {
       const code = newCode.trim();
       const name = newName.trim().toUpperCase();
-      if (finalCompanies.some((c) => c.code === code)) {
+      if (
+        finalCompanies.some(
+          (c) => c.code.trim().toUpperCase() === code.toUpperCase()
+        )
+      ) {
         setError(`Podjetje s šifro ${code} že obstaja.`);
         return;
       }
@@ -416,6 +451,7 @@ export function SettingsModal({
       return;
     }
 
+    setDraftCompanies(finalCompanies);
     updateSettings({
       startingId: parsedId,
       companies: finalCompanies,
@@ -641,27 +677,44 @@ export function SettingsModal({
                         <div className="grid grid-cols-1 gap-2 sm:grid-cols-12">
                           <input
                             type="text"
+                            maxLength={64}
                             aria-label="Šifra podjetja"
-                            disabled={isProtected}
                             value={editCodeValue}
                             onChange={(e) => setEditCodeValue(e.target.value)}
+                            onKeyDown={(e) => {
+                              if (e.key === "Enter") {
+                                e.preventDefault();
+                                handleConfirmEditCompany(company.code);
+                              }
+                            }}
                             placeholder="Šifra"
-                            className="rounded-md border border-slate-200 bg-white px-2.5 py-1.5 font-mono text-xs disabled:opacity-60 dark:border-[#27272A] dark:bg-[#09090B] sm:col-span-2"
+                            className="rounded-md border border-slate-200 bg-white px-2.5 py-1.5 font-mono text-xs dark:border-[#27272A] dark:bg-[#09090B] sm:col-span-2"
                           />
                           <input
                             type="text"
                             aria-label="Uradni naziv podjetja"
-                            disabled={isProtected}
                             value={editNameValue}
                             onChange={(e) => setEditNameValue(e.target.value)}
+                            onKeyDown={(e) => {
+                              if (e.key === "Enter") {
+                                e.preventDefault();
+                                handleConfirmEditCompany(company.code);
+                              }
+                            }}
                             placeholder="Uradni naziv podjetja"
-                            className="rounded-md border border-slate-200 bg-white px-2.5 py-1.5 text-xs disabled:opacity-60 dark:border-[#27272A] dark:bg-[#09090B] sm:col-span-5"
+                            className="rounded-md border border-slate-200 bg-white px-2.5 py-1.5 text-xs dark:border-[#27272A] dark:bg-[#09090B] sm:col-span-5"
                           />
                           <input
                             type="text"
                             aria-label="Vzdevki / ključne besede"
                             value={editAliasesValue}
                             onChange={(e) => setEditAliasesValue(e.target.value)}
+                            onKeyDown={(e) => {
+                              if (e.key === "Enter") {
+                                e.preventDefault();
+                                handleConfirmEditCompany(company.code);
+                              }
+                            }}
                             placeholder="Vzdevki (vejica)"
                             className="rounded-md border border-slate-200 bg-white px-2.5 py-1.5 text-xs dark:border-[#27272A] dark:bg-[#09090B] sm:col-span-5"
                           />
@@ -709,11 +762,7 @@ export function SettingsModal({
                         <button
                           type="button"
                           onClick={() => handleStartEditCompany(company)}
-                          title={
-                            isProtected
-                              ? "Uredi vzdevke / ključne besede"
-                              : "Uredi podjetje"
-                          }
+                          title="Uredi šifro, naziv ali vzdevke podjetja"
                           aria-label={`Uredi podjetje ${company.code}`}
                           className="rounded p-1 text-slate-400 hover:bg-slate-200/70 hover:text-slate-700 dark:hover:bg-zinc-800 dark:hover:text-zinc-200"
                         >
@@ -743,9 +792,16 @@ export function SettingsModal({
                 <input
                   id="new-company-code"
                   type="text"
+                  maxLength={64}
                   placeholder="Šifra (npr. 7)"
                   value={newCode}
                   onChange={(e) => setNewCode(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") {
+                      e.preventDefault();
+                      handleAddCompany();
+                    }
+                  }}
                   className="rounded-md border border-slate-200 bg-white px-2.5 py-1.5 font-mono text-xs text-[#0F172A] dark:border-[#27272A] dark:bg-[#09090B] dark:text-[#FAFAFA] sm:col-span-3"
                 />
                 <input
@@ -754,6 +810,12 @@ export function SettingsModal({
                   placeholder="Uradni naziv podjetja"
                   value={newName}
                   onChange={(e) => setNewName(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") {
+                      e.preventDefault();
+                      handleAddCompany();
+                    }
+                  }}
                   className="rounded-md border border-slate-200 bg-white px-2.5 py-1.5 text-xs text-[#0F172A] dark:border-[#27272A] dark:bg-[#09090B] dark:text-[#FAFAFA] sm:col-span-5"
                 />
                 <input
@@ -762,6 +824,12 @@ export function SettingsModal({
                   placeholder="Vzdevki / ključne besede (vejica)"
                   value={newAliases}
                   onChange={(e) => setNewAliases(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") {
+                      e.preventDefault();
+                      handleAddCompany();
+                    }
+                  }}
                   className="rounded-md border border-slate-200 bg-white px-2.5 py-1.5 text-xs text-[#0F172A] dark:border-[#27272A] dark:bg-[#09090B] dark:text-[#FAFAFA] sm:col-span-4"
                 />
                 <button

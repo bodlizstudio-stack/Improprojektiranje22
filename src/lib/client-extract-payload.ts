@@ -12,7 +12,7 @@ import {
 } from "@/lib/security/zip-guard";
 
 export const VERCEL_SAFE_UPLOAD_BYTES = Math.floor(3.5 * 1024 * 1024); // 3,5 MB
-export const MAX_CLIENT_EXTRACTED_TEXT_CHARS = 40_000;
+export const MAX_CLIENT_EXTRACTED_TEXT_CHARS = 38_000;
 export const MAX_CLIENT_PDF_TEXT_PAGES = 15;
 export const MAX_CLIENT_VISION_DIMENSION_PX = 1600;
 export const CLIENT_VISION_JPEG_QUALITY = 0.8;

@@ -198,7 +198,7 @@ export interface CompanyOption {
 }
 
 export const CompanyOptionSchema = z.object({
-  code: z.string().trim().min(1, "Šifra podjetja je obvezna.").max(16),
+  code: z.string().trim().min(1, "Šifra podjetja je obvezna.").max(64),
   name: z.string().trim().min(1, "Ime podjetja je obvezno.").max(120),
   aliases: z.array(z.string().trim().max(120)).default([]),
 });
@@ -314,6 +314,36 @@ function companiesRegistryEqual(
       (alias, aliasIndex) => alias === (other.aliases?.[aliasIndex] ?? "")
     );
   });
+}
+
+/**
+ * Očisti šifrant podjetij (obreže presledke in odstrani prazne vnose),
+ * pri čemer natančno ohrani vse uporabniško vnesene ali urejene šifre, nazive in vzdevke.
+ */
+export function sanitizeCompaniesRegistry(
+  companies: CompanyOption[]
+): CompanyOption[] {
+  if (!Array.isArray(companies) || companies.length === 0) {
+    return DEFAULT_COMPANIES;
+  }
+  const cleaned: CompanyOption[] = [];
+  const seenCodes = new Set<string>();
+  for (const company of companies) {
+    if (!company || typeof company !== "object") continue;
+    const code = String(company.code ?? "").trim();
+    const name = String(company.name ?? "").trim();
+    if (!code || !name) continue;
+    const codeKey = code.toUpperCase();
+    if (seenCodes.has(codeKey)) continue;
+    seenCodes.add(codeKey);
+    const aliases = Array.isArray(company.aliases)
+      ? company.aliases
+          .map((alias) => String(alias ?? "").trim())
+          .filter(Boolean)
+      : [];
+    cleaned.push({ code, name, aliases });
+  }
+  return cleaned.length > 0 ? cleaned : DEFAULT_COMPANIES;
 }
 
 /**
@@ -1172,7 +1202,7 @@ export const DocumentMetadataSchema = z
       errorMap: () => ({ message: "Izberite veljavno vrsto dokumenta." }),
     }),
     podjetje: z.string().trim().min(1, "Podjetje je obvezno.").max(120),
-    sifraPodjetja: z.string().trim().min(1, "Šifra podjetja je obvezna.").max(16),
+    sifraPodjetja: z.string().trim().min(1, "Šifra podjetja je obvezna.").max(64),
     stInterneFakture: z.string().trim().max(80).default(""),
     stDobaviteljeveFakture: z.string().trim().max(80).default(""),
     naslovnik: z
@@ -1591,7 +1621,7 @@ export const ExportZipDraftDocumentSchema = z.object({
   mesecObracuna: z.string().trim().default(""),
   vrstaDokumenta: z.enum(VRSTE_DOKUMENTOV).default("POŠTA"),
   podjetje: z.string().trim().max(120).default("INPRO GROUP D.O.O."),
-  sifraPodjetja: z.string().trim().max(16).default(MAIN_COMPANY_CODE),
+  sifraPodjetja: z.string().trim().max(64).default(MAIN_COMPANY_CODE),
   stInterneFakture: z.string().trim().max(80).default(""),
   stDobaviteljeveFakture: z.string().trim().max(80).default(""),
   naslovnik: z

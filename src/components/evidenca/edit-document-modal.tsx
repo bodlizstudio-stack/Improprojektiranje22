@@ -92,10 +92,28 @@ export function EditDocumentModal({
         next.datumA = computeDatumA(patch.datumPrejema);
         next.mesecObracuna = computeMesecObracuna(patch.datumPrejema);
       }
-      if (patch.podjetje !== undefined) {
-        const matched = companies.find((c) => c.name === patch.podjetje);
+      if (patch.podjetje !== undefined && patch.sifraPodjetja === undefined) {
+        const matched = companies.find(
+          (c) =>
+            c.name.trim().toUpperCase() ===
+            patch.podjetje!.trim().toUpperCase()
+        );
         if (matched) {
           next.sifraPodjetja = matched.code;
+        }
+      } else if (
+        patch.sifraPodjetja !== undefined &&
+        patch.podjetje === undefined
+      ) {
+        next.sifraPodjetja = patch.sifraPodjetja;
+        const trimmedCode = patch.sifraPodjetja.trim().toUpperCase();
+        if (trimmedCode) {
+          const matchedByCode = companies.find(
+            (c) => c.code.trim().toUpperCase() === trimmedCode
+          );
+          if (matchedByCode) {
+            next.podjetje = matchedByCode.name;
+          }
         }
       }
       if (next.vrstaDokumenta === "POŠTA" || next.vrstaDokumenta === "DOPIS") {
@@ -341,6 +359,17 @@ export function EditDocumentModal({
                 onChange={(e) => patchDraft({ podjetje: e.target.value })}
                 className={inputBase}
               >
+                {draft.podjetje &&
+                  !companies.some(
+                    (c) =>
+                      c.name.trim().toUpperCase() ===
+                      draft.podjetje.trim().toUpperCase()
+                  ) && (
+                    <option value={draft.podjetje}>
+                      {draft.sifraPodjetja ? `${draft.sifraPodjetja} — ` : ""}
+                      {draft.podjetje}
+                    </option>
+                  )}
                 {companies.map((c) => (
                   <option key={c.code} value={c.name}>
                     {c.code} — {c.name}
@@ -359,9 +388,10 @@ export function EditDocumentModal({
               <input
                 id="modal-doc-sifra"
                 type="text"
-                readOnly
+                maxLength={64}
                 value={draft.sifraPodjetja}
-                className="mt-1 w-full rounded-md border border-slate-200/80 bg-slate-100/70 px-2 py-1.5 text-center font-mono text-xs font-semibold text-slate-600 dark:border-slate-800 dark:bg-zinc-900 dark:text-zinc-300"
+                onChange={(e) => patchDraft({ sifraPodjetja: e.target.value })}
+                className={`${inputBase} text-center font-mono font-semibold`}
               />
             </div>
           </div>

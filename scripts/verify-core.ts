@@ -110,6 +110,7 @@ import {
   normalizeCurrencyCode,
   normalizeDatesInDescription,
   OWN_COMPANY_RECIPIENT_WARNING,
+  sanitizeCompaniesRegistry,
   sanitizeFilenameSegment,
   selectDocumentsForTerminskiPlan,
   slovenianDateToUtcDate,
@@ -4279,6 +4280,80 @@ async function run() {
   const detailedResult = await expandZipArchiveDetailed(detailedZipBuf);
   assert.equal(detailedResult.files.length, 1);
   assert.deepEqual(detailedResult.emptyFileNames, ["prazen.pdf"]);
+
+  // 34.g POST /api/extract s >40.000 znakov (\r\n prelomi vrstic) nikoli ne vrne Zod napake 400
+  const prevSecret34g = process.env.SESSION_SECRET;
+  const prevProvider34g = process.env.AI_PROVIDER;
+  const prevGeminiKey34g = process.env.GEMINI_API_KEY;
+  try {
+    process.env.SESSION_SECRET = "test-session-secret-key-for-extract-34g-verification";
+    process.env.AI_PROVIDER = "mock";
+    delete process.env.GEMINI_API_KEY;
+
+    const sessionToken34g = await createSessionToken("test@inprogroup.si");
+    const cookieHeader34g = `${SESSION_COOKIE_NAME}=${sessionToken34g}`;
+    const longCrlfText =
+      "PREJETI RAČUN\r\nDobavitelj: PETROL D.D.\r\nPrejemnik: POSEBNO PODJETJE D.O.O.\r\nRačun št.: P-45K\r\nDatum prejema: 24.12.2026\r\nSkupaj za plačilo: 122,00 EUR\r\n" +
+      "Dodatna vrstica besedila.\r\n".repeat(1800);
+    assert.ok(longCrlfText.length > 40_000, "Testni niz mora presegati 40.000 znakov");
+
+    const customRegistry34g = sanitizeCompaniesRegistry([
+      { code: "06", name: "INPRO GROUP D.O.O.", aliases: ["INPRO GROUP"] },
+      { code: "A-7", name: "POSEBNO PODJETJE D.O.O.", aliases: ["POSEBNO"] },
+    ]);
+    assert.equal(customRegistry34g[0]?.code, "06");
+    assert.equal(customRegistry34g[1]?.code, "A-7");
+
+    const longReq34g = new NextRequest("http://localhost:7000/api/extract", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        cookie: cookieHeader34g,
+      },
+      body: JSON.stringify({
+        fileName: "ogromen_tekst_45k.pdf",
+        originalSizeBytes: 12 * 1024 * 1024,
+        companies: customRegistry34g,
+        clientExtractedText: longCrlfText,
+      }),
+    });
+    const longRes34g = await extractRoutePost(longReq34g);
+    assert.equal(
+      longRes34g.status,
+      200,
+      "Besedilo > 40.000 znakov z CRLF prelomi se mora varno normalizirati in vrniti HTTP 200"
+    );
+    const longBody34g = (await longRes34g.json()) as {
+      fields: { podjetje: string; sifraPodjetja: string };
+    };
+    assert.equal(longBody34g.fields.podjetje, "POSEBNO PODJETJE D.O.O.");
+    assert.equal(longBody34g.fields.sifraPodjetja, "A-7");
+
+    // Preveri ohranitev poljubnih šifer podjetij v DocumentMetadataSchema in Excel izvozu
+    for (const customCode of ["06", "12", "A-7"]) {
+      const parsedMeta = DocumentMetadataSchema.parse({
+        id: 72000,
+        datumA: "2026-12-28",
+        datumPrejema: "28.12.2026",
+        mesecObracuna: "1.12.2026",
+        vrstaDokumenta: "POŠTA",
+        podjetje: "POSEBNO PODJETJE D.O.O.",
+        sifraPodjetja: customCode,
+        naslovnik: "TEST STRANKA",
+        vrstaStoritve: "OPIS",
+      });
+      assert.equal(parsedMeta.sifraPodjetja, customCode);
+      const rowValues = buildDocumentRowValues(parsedMeta);
+      assert.equal(rowValues[4], customCode === "12" ? 12 : customCode);
+    }
+  } finally {
+    if (prevSecret34g === undefined) delete process.env.SESSION_SECRET;
+    else process.env.SESSION_SECRET = prevSecret34g;
+    if (prevProvider34g === undefined) delete process.env.AI_PROVIDER;
+    else process.env.AI_PROVIDER = prevProvider34g;
+    if (prevGeminiKey34g === undefined) delete process.env.GEMINI_API_KEY;
+    else process.env.GEMINI_API_KEY = prevGeminiKey34g;
+  }
 
   console.log("VSI TESTI OSNOVNE LOGIKE SO USPEŠNO OPRAVLJENI!");
 }
