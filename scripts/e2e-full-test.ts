@@ -29,6 +29,12 @@ function assert(condition: unknown, message: string): asserts condition {
   }
 }
 
+function bufferToArrayBuffer(buf: Uint8Array): ArrayBuffer {
+  const copy = new Uint8Array(buf.byteLength);
+  copy.set(buf);
+  return copy.buffer;
+}
+
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
@@ -133,6 +139,47 @@ async function writeLargeJpeg(filePath: string, sizeBytes: number): Promise<void
   payload[payload.length - 2] = 0xff;
   payload[payload.length - 1] = 0xd9;
   await fs.writeFile(filePath, payload);
+}
+
+async function writeExistingIgorTerminskiPlanExcel(filePath: string): Promise<void> {
+  const wb = new ExcelJS.Workbook();
+  const ws = wb.addWorksheet("List1", {
+    views: [{ state: "frozen", ySplit: 7 }],
+  });
+  ws.getCell("A1").value = "IGOR PISARNA REŽIJE";
+  ws.getRow(6).getCell(1).value = "Elektro";
+  ws.getRow(6).getCell(2).value = "Petrol - plin";
+  ws.getRow(6).getCell(3).value = "Odpadki";
+  ws.getRow(6).getCell(4).value = "Kanalizacija";
+  for (let c = 1; c <= 4; c += 1) {
+    ws.getRow(7).getCell(c).fill = {
+      type: "pattern",
+      pattern: "solid",
+      fgColor: { argb: "FF92D050" },
+    };
+  }
+  ws.getRow(7).getCell(1).value = "25.6.201";
+
+  const sampleRows: Array<[string, Date, string]> = [
+    ["TELEKOM SLOVENIJE, PL. 38 E", new Date(Date.UTC(2026, 11, 21)), ""],
+    ["KLEMEN VAMPELJ, VLOŽI ZA PROJEKTNE POGOJE", new Date(Date.UTC(2026, 11, 22)), ""],
+    ["IZS, PL. 182 E", new Date(Date.UTC(2026, 11, 24)), ""],
+    ["ALOJZ POVHE, OBL. M", new Date(Date.UTC(2027, 0, 3)), "10.00"],
+    ["ZOB. ORD. MAT.", new Date(Date.UTC(2027, 0, 12)), "07.00"],
+    ["DOMOVANJE, INPRO-PROJEKTIRANJE, GOSTOVANJE, POTEK", new Date(Date.UTC(2027, 0, 14)), ""],
+    ["OKRAJNO SODIŠČE V ŠMARJU PRI JELŠAH, OBREHT", new Date(Date.UTC(2027, 0, 28)), "13.00"],
+  ];
+
+  sampleRows.forEach(([opis, dateVal, ura], idx) => {
+    const r = ws.getRow(8 + idx);
+    r.getCell(1).value = opis;
+    r.getCell(2).value = dateVal;
+    r.getCell(2).numFmt = "dd.mm.yyyy";
+    r.getCell(3).value = ura;
+    r.getCell(3).numFmt = "@";
+  });
+
+  await fs.writeFile(filePath, Buffer.from(await wb.xlsx.writeBuffer()));
 }
 
 async function writeExistingExcel(filePath: string): Promise<void> {
@@ -468,6 +515,12 @@ async function runScenario(options: {
       "Novo podjetje mora biti v spustnem meniju Podjetje"
     );
     await fillMissingRequiredFields(page);
+    // Obkljukaj prvi dokument za Terminski plan že na Delovni mizi
+    const deskPlanCheckbox = page
+      .locator("label", { hasText: "Dodaj v terminski plan" })
+      .locator("input[type='checkbox']");
+    await deskPlanCheckbox.check();
+    assert(await deskPlanCheckbox.isChecked(), "Kljukica Dodaj v terminski plan na mizi mora delovati");
     await page.getByRole("button", { name: "Potrdi dokument" }).click();
     await waitForAiIdle(page);
     const confirmAll = page.getByRole("button", { name: /Potrdi vse/ });
@@ -519,10 +572,6 @@ async function runScenario(options: {
     await page.getByPlaceholder("Išči po ID, naslovniku, storitvi, številki fakture...").fill("TESTNI");
     await page.getByPlaceholder("Išči po ID, naslovniku, storitvi, številki fakture...").fill("");
     await page.locator("select").nth(0).selectOption({ index: 0 }).catch(() => {});
-    const terminski = page.getByRole("button", { name: /terminski plan/i });
-    await terminski.click();
-    await page.getByText("Terminski plan je še v delu.").waitFor({ timeout: 8_000 });
-
     const evidencaRows = page.locator("table tbody tr");
     await evidencaRows.first().waitFor({ timeout: 15_000 });
     const evidencaCount = await evidencaRows.count();
@@ -530,6 +579,189 @@ async function runScenario(options: {
       evidencaCount >= 12,
       `Evidenca mora vsebovati vsaj 12 potrjenih dokumentov, dobil ${evidencaCount}`
     );
+
+    // Preveri, da na gumbu NI več oznake "Še v delu"
+    const terminski = page.getByRole("button", { name: /Naredi terminski plan/i });
+    await terminski.waitFor({ timeout: 8_000 });
+    const terminskiBtnTextBefore = await terminski.innerText();
+    assert(
+      !terminskiBtnTextBefore.includes("Še v delu"),
+      `Na gumbu Naredi terminski plan ne sme več biti 'Še v delu': ${terminskiBtnTextBefore}`
+    );
+
+    // V stolpcu PLAN v tabeli obkljukaj še 2 dodatna dokumenta
+    const planRowCheckboxes = page.locator(
+      "table tbody input[aria-label*='v terminski plan']"
+    );
+    const totalPlanCheckboxes = await planRowCheckboxes.count();
+    assert(totalPlanCheckboxes >= 3, "Stolpec PLAN mora imeti kljukice v vrsticah");
+    let checkedNow = 0;
+    for (let i = 0; i < totalPlanCheckboxes && checkedNow < 3; i += 1) {
+      const cb = planRowCheckboxes.nth(i);
+      if (!(await cb.isChecked())) {
+        await cb.check();
+      }
+      checkedNow += 1;
+    }
+    await sleep(300);
+    const terminskiBtnTextAfter = await terminski.innerText();
+    assert(
+      /Naredi terminski plan\s*\(3\)/.test(terminskiBtnTextAfter),
+      `Gumb mora pokazati števec obkljukanih (3), dobil: ${terminskiBtnTextAfter}`
+    );
+
+    // Odpri modal Terminskega plana, analiziraj, uredi celice, dodaj/izbriši vrstico in prenesi vse 3 oblike .xlsx
+    await terminski.click();
+    const tpDialog = page.getByRole("dialog", {
+      name: /Terminski plan \(po Igorjevem Excelu\)/i,
+    });
+    await tpDialog.waitFor({ timeout: 10_000 });
+
+    await tpDialog.locator("[data-testid='tp-analyze-btn']").click();
+    const previewRows = tpDialog.locator("[data-testid='tp-preview-row']");
+    await previewRows.first().waitFor({ timeout: 30_000 });
+    const initialRowCount = await previewRows.count();
+    assert(
+      initialRowCount >= 3,
+      `Predogled mora vsebovati vsaj 3 obkljukane vrstice, dobil ${initialRowCount}`
+    );
+
+    // Uredi 1. vrstico: opis, datum in uro ("7:00" -> po bluru "07.00")
+    const firstRow = previewRows.first();
+    const opisInput = firstRow.getByLabel("Opis zadeve");
+    await opisInput.fill("ue domžale, dopolnitev vloge gd");
+    await opisInput.blur();
+    const datumInput = firstRow.getByLabel("Datum roka");
+    await datumInput.fill("9.1.2027");
+    await datumInput.blur();
+    assert(
+      (await datumInput.inputValue()) === "09.01.2027",
+      "Datum v predogledu se mora normalizirati v 09.01.2027"
+    );
+    const uraInput = firstRow.getByLabel("Ura termina");
+    await uraInput.fill("7:00");
+    await uraInput.blur();
+    assert(
+      (await uraInput.inputValue()) === "07.00",
+      "Ura v predogledu se mora normalizirati v 07.00"
+    );
+
+    // Dodaj novo vrstico in nato eno podvojeno izbriši
+    await tpDialog.locator("[data-testid='tp-add-row-btn']").click();
+    assert(
+      (await previewRows.count()) === initialRowCount + 1,
+      "Gumb + Dodaj vrstico mora dodati vrstico"
+    );
+    const addedRow = previewRows.last();
+    await addedRow.getByLabel("Opis zadeve").fill("TELEKOM SLOVENIJE, PL. 38 E");
+    await addedRow.getByLabel("Datum roka").fill("21.12.2026");
+    await addedRow.getByLabel("Datum roka").blur();
+
+    await addedRow.getByRole("button", { name: "Podvoji vrstico" }).click();
+    assert(
+      (await previewRows.count()) === initialRowCount + 2,
+      "Podvoji vrstico mora dodati kopijo"
+    );
+    await previewRows
+      .last()
+      .getByRole("button", { name: "Izbriši vrstico" })
+      .click();
+    assert(
+      (await previewRows.count()) === initialRowCount + 1,
+      "Izbriši vrstico mora odstraniti vrstico"
+    );
+
+    // 1) Prenesi NOV Razširjeni Excel (A–I)
+    await tpDialog.locator("[data-testid='tp-layout-extended']").click();
+    const extDlPromise = page.waitForEvent("download", { timeout: 30_000 });
+    await tpDialog.locator("[data-testid='tp-download-btn']").click();
+    const extDl = await extDlPromise;
+    const extPath = path.join(
+      options.downloadDir,
+      `ext_${options.storageMode}_${extDl.suggestedFilename()}`
+    );
+    await extDl.saveAs(extPath);
+    const extWb = new ExcelJS.Workbook();
+    await extWb.xlsx.load(bufferToArrayBuffer(await fs.readFile(extPath)));
+    const extSheet = extWb.getWorksheet("Terminski plan");
+    assert(Boolean(extSheet), "Razširjeni Excel mora vsebovati list 'Terminski plan'");
+    assert(
+      extSheet!.getRow(1).getCell(1).value === "OPIS / ZADEVA" &&
+        extSheet!.getRow(1).getCell(9).value === "IME DATOTEKE",
+      "Razširjeni Excel mora imeti 9 stolpcev A–I"
+    );
+
+    // 2) Prenesi NOV Kompaktni Excel (A–C)
+    await tpDialog.locator("[data-testid='tp-layout-compact']").click();
+    const cmpDlPromise = page.waitForEvent("download", { timeout: 30_000 });
+    await tpDialog.locator("[data-testid='tp-download-btn']").click();
+    const cmpDl = await cmpDlPromise;
+    const cmpPath = path.join(
+      options.downloadDir,
+      `cmp_${options.storageMode}_${cmpDl.suggestedFilename()}`
+    );
+    await cmpDl.saveAs(cmpPath);
+    const cmpWb = new ExcelJS.Workbook();
+    await cmpWb.xlsx.load(bufferToArrayBuffer(await fs.readFile(cmpPath)));
+    const cmpSheet = cmpWb.getWorksheet("Terminski plan");
+    assert(Boolean(cmpSheet), "Kompaktni Excel mora vsebovati list 'Terminski plan'");
+    assert(
+      cmpSheet!.getRow(1).getCell(3).value === "URA" &&
+        cmpSheet!.getRow(1).getCell(4).value === null,
+      "Kompaktni Excel mora imeti samo stolpce A–C"
+    );
+    let foundTextTime07 = false;
+    cmpSheet!.eachRow((row, rNum) => {
+      if (rNum > 1 && row.getCell(3).value === "07.00" && row.getCell(3).numFmt === "@") {
+        foundTextTime07 = true;
+      }
+    });
+    assert(foundTextTime07, "Ura '07.00' mora biti zapisana kot tekst '@' v kompaktnem Excelu");
+
+    // 3) Uvozi sintetični Igorjev obstoječi Terminski plan .xlsx (z zamrznjenimi vrsticami 1–7) in prenesi posodobljenega
+    await tpDialog
+      .locator("[data-testid='tp-existing-file-input']")
+      .setInputFiles(path.join(options.filesDir, "igor_terminski_plan.xlsx"));
+    const metaBanner = tpDialog.locator("[data-testid='tp-existing-meta']");
+    await metaBanner.waitFor({ timeout: 15_000 });
+    const metaText = await metaBanner.innerText();
+    assert(
+      metaText.includes("Prepoznanih 7 vrstic") &&
+        metaText.includes("Zgornjih 7 fiksnih vrstic ostane nedotaknjenih"),
+      `Napačen izpis analize obstoječega Excela: ${metaText}`
+    );
+    // Vrstica TELEKOM SLOVENIJE, PL. 38 E (21.12.2026) mora biti prepoznana kot dvojnik
+    await tpDialog
+      .locator("[data-testid='tp-duplicate-badge']")
+      .first()
+      .waitFor({ timeout: 8_000 });
+
+    const updDlPromise = page.waitForEvent("download", { timeout: 30_000 });
+    await tpDialog.locator("[data-testid='tp-download-btn']").click();
+    const updDl = await updDlPromise;
+    const updPath = path.join(
+      options.downloadDir,
+      `upd_${options.storageMode}_${updDl.suggestedFilename()}`
+    );
+    await updDl.saveAs(updPath);
+    const updWb = new ExcelJS.Workbook();
+    await updWb.xlsx.load(bufferToArrayBuffer(await fs.readFile(updPath)));
+    const updSheet = updWb.getWorksheet("List1");
+    assert(Boolean(updSheet), "Posodobljeni Igorjev Excel mora ohraniti list List1");
+    assert(
+      (updSheet!.views[0] as { ySplit?: number })?.ySplit === 7 &&
+        updSheet!.getRow(6).getCell(1).value === "Elektro" &&
+        updSheet!.getRow(6).getCell(2).value === "Petrol - plin" &&
+        updSheet!.getRow(7).getCell(1).value === "25.6.201",
+      "Zgornjih 7 zamrznjenih vrstic (Elektro / Petrol - plin / zelena vrstica) mora ostati nedotaknjenih"
+    );
+    assert(
+      updSheet!.rowCount >= 17,
+      `Posodobljeni Igorjev Excel mora vsebovati dopisane nove vrstice pod vrstico 14, dobil rowCount=${updSheet!.rowCount}`
+    );
+
+    await tpDialog.getByRole("button", { name: "Zapri", exact: true }).click();
+    await tpDialog.waitFor({ state: "hidden", timeout: 8_000 });
 
     const excelExportBtn = page.getByRole("button", { name: /Izvozi v Excel|Dodaj podatke v obstoječi Excel/ }).first();
     assert(await excelExportBtn.isEnabled(), "Gumb za Excel izvoz mora biti omogočen");
@@ -648,6 +880,9 @@ async function prepareFixtures(dir: string): Promise<void> {
   await writeZipWithFiveDocs(path.join(dir, "paket.zip"));
   await fs.writeFile(path.join(dir, "ponarejen.pdf"), Buffer.from("TO NI PDF DATOTEKA", "utf8"));
   await writeExistingExcel(path.join(dir, "obstojeca_evidenca.xlsx"));
+  await writeExistingIgorTerminskiPlanExcel(
+    path.join(dir, "igor_terminski_plan.xlsx")
+  );
 }
 
 async function main() {

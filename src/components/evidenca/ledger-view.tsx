@@ -26,6 +26,7 @@ import { useEffect, useMemo, useState } from "react";
 import { FilenameRuleBar } from "@/components/dashboard/filename-rule-bar";
 import { EditDocumentModal } from "@/components/evidenca/edit-document-modal";
 import { ExcelLinkBar } from "@/components/excel-link-bar";
+import { TerminskiPlanModal } from "@/components/terminski-plan-modal";
 import {
   useDocumentStore,
   type WorkspaceDocument,
@@ -50,20 +51,6 @@ import {
 } from "@/lib/zip-builder";
 
 const PAGE_SIZE = 50;
-
-function formatRokCount(count: number): string {
-  const mod100 = count % 100;
-  const mod10 = count % 10;
-  if (mod100 === 1) return `${count} rok`;
-  if (mod100 === 2) return `${count} roka`;
-  if (mod100 === 3 || mod100 === 4) return `${count} roki`;
-  if (mod10 === 1 && mod100 !== 11) return `${count} rok`;
-  if (mod10 === 2 && mod100 !== 12) return `${count} roka`;
-  if ((mod10 === 3 || mod10 === 4) && mod100 !== 13 && mod100 !== 14) {
-    return `${count} roki`;
-  }
-  return `${count} rokov`;
-}
 
 function triggerBlobDownload(blob: Blob, filename: string) {
   const url = URL.createObjectURL(blob);
@@ -102,8 +89,7 @@ export function LedgerView() {
   );
 
   const [search, setSearch] = useState("");
-  const [generatingPlan, setGeneratingPlan] = useState(false);
-  const [planElapsedSeconds, setPlanElapsedSeconds] = useState(0);
+  const [terminskiModalOpen, setTerminskiModalOpen] = useState(false);
   const [sortKey, setSortKey] = useState<
     | "id"
     | "vkljuciVTerminskiPlan"
@@ -214,19 +200,6 @@ export function LedgerView() {
       </button>
     );
   };
-
-  useEffect(() => {
-    if (!generatingPlan) {
-      setPlanElapsedSeconds(0);
-      return;
-    }
-    const startedAt = Date.now();
-    setPlanElapsedSeconds(0);
-    const id = setInterval(() => {
-      setPlanElapsedSeconds(Math.max(1, Math.floor((Date.now() - startedAt) / 1000)));
-    }, 1000);
-    return () => clearInterval(id);
-  }, [generatingPlan]);
 
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -626,12 +599,8 @@ export function LedgerView() {
   };
 
   const handleGenerateTerminskiPlan = () => {
-    showToast({
-      title: "Terminski plan je še v delu.",
-      description: "Terminski plan je še v delu in bo kmalu na voljo.",
-      tone: "info",
-      durationMs: 4000,
-    });
+    if (confirmedDocuments.length === 0) return;
+    setTerminskiModalOpen(true);
   };
 
   return (
@@ -654,15 +623,20 @@ export function LedgerView() {
         <div className="flex flex-wrap items-center gap-2.5">
           <button
             type="button"
+            disabled={confirmedDocuments.length === 0}
             onClick={handleGenerateTerminskiPlan}
-            title="Terminski plan je še v delu in bo kmalu na voljo."
-            aria-label="Naredi terminski plan – Še v delu"
-            className="inline-flex items-center gap-2 rounded-lg border border-slate-300/90 bg-slate-100/90 px-4 py-2 text-xs font-semibold text-slate-700 shadow-sm transition-all duration-200 ease-out hover:bg-slate-200/80 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-200 dark:hover:bg-zinc-800"
+            title={
+              selectedPlanCount > 0
+                ? `Odpri predogled in izvoz Terminskega plana (${selectedPlanCount} obkljukanih)`
+                : "Odpri predogled in izvoz Terminskega plana po Igorjevem Excelu"
+            }
+            className="inline-flex items-center gap-2 rounded-lg bg-[#0F4C5C] px-4 py-2.5 text-xs font-semibold text-white shadow-sm transition-all duration-200 ease-out hover:bg-[#0B3945] disabled:cursor-not-allowed disabled:opacity-50 dark:bg-teal-700 dark:text-white dark:hover:bg-teal-600"
           >
-            <CalendarClock className="h-4 w-4 text-amber-600 dark:text-amber-400" />
-            <span>Naredi terminski plan</span>
-            <span className="rounded-full border border-amber-300/80 bg-amber-100 px-2 py-0.5 text-[10px] font-semibold text-amber-800 dark:border-amber-700/60 dark:bg-amber-950/70 dark:text-amber-300">
-              Še v delu
+            <CalendarClock className="h-4 w-4" />
+            <span>
+              {selectedPlanCount > 0
+                ? `Naredi terminski plan (${selectedPlanCount})`
+                : "Naredi terminski plan"}
             </span>
           </button>
 
@@ -1323,6 +1297,14 @@ export function LedgerView() {
           </div>
         </div>
       )}
+      <TerminskiPlanModal
+        open={terminskiModalOpen}
+        onClose={() => setTerminskiModalOpen(false)}
+        selectedDocs={selectedPlanDocs}
+        allDocs={filtered.length > 0 ? filtered : confirmedDocuments}
+        geminiModel={geminiModel}
+        filenameOptions={activeFilenameOptions}
+      />
       <EditDocumentModal
         doc={editingDoc}
         onClose={() => setEditingDoc(null)}

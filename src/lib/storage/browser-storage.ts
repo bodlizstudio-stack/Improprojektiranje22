@@ -23,6 +23,8 @@ export const LEGACY_FILENAME_RULE_STORAGE_KEY = "inpro22_filename_rule_v1";
 export const BROWSER_LEDGER_STORAGE_KEY = "inpro22_browser_ledger_v1";
 export const LINKED_EXCEL_META_STORAGE_KEY = "inpro_linked_excel_meta_v1";
 export const LINKED_EXCEL_IDB_UID = "__inpro_linked_excel_v1__";
+export const TERMINSKI_PLAN_EXCEL_IDB_UID =
+  "__inpro_terminski_plan_excel_v1__";
 export const BROWSER_FILES_DB_NAME = "inpro22_browser_files_v1";
 export const BROWSER_FILES_STORE_NAME = "files";
 export const DEFAULT_STARTING_ID = 70001;
@@ -59,6 +61,7 @@ export interface BrowserLedgerRecord {
   metadata: DocumentMetadata;
   originalFileName: string;
   fileSizeBytes: number | null;
+  extractedTextPreview?: string | null;
   archivedOffDesk: boolean;
   confirmedAt: string;
 }

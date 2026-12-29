@@ -1,15 +1,17 @@
 import { NextRequest, NextResponse } from "next/server";
 import { extractText } from "unpdf";
+import { z } from "zod";
 import { AiRateLimitError } from "@/lib/ai/gemini-adapter";
 import {
   generateTerminskiPlanItems,
   TerminskiPlanRequestSchema,
   type TerminskiPlanInputDoc,
 } from "@/lib/ai/terminski-plan";
-import { buildTerminskiPlanWorkbook } from "@/lib/excel-terminski-plan";
+import { TERMINSKI_PLAN_TIPS } from "@/lib/excel-terminski-plan";
 import { isBrowserOnlyStorage } from "@/lib/runtime-mode";
 import { extractSafeFileExtension } from "@/lib/security/pdf-validator";
 import { checkRateLimit, getClientIp } from "@/lib/security/rate-limit";
+import { isSameOriginMutationRequest } from "@/lib/security/request-origin";
 import {
   SESSION_COOKIE_NAME,
   verifySessionToken,
@@ -23,6 +25,27 @@ import { listLocalDocuments } from "@/lib/storage/local-ledger";
 
 export const runtime = "nodejs";
 export const maxDuration = 60;
+
+const TerminskiPlanResponseItemSchema = z.object({
+  sourceDocId: z.number().int().min(1),
+  opis: z.string().max(120),
+  datum: z.string().max(20),
+  ura: z.string().max(16),
+  povzetek: z.string().max(300),
+  tip: z.enum(TERMINSKI_PLAN_TIPS),
+  podjetje: z.string().max(160),
+  status: z.enum(["Odprto", "V teku", "Čaka stranko", "Opravljeno"]).optional(),
+  sourceFilename: z.string().max(360),
+});
+
+const TerminskiPlanApiResponseSchema = z.object({
+  ok: z.literal(true),
+  items: z.array(TerminskiPlanResponseItemSchema),
+  skippedCount: z.number().int().min(0),
+  modelUsed: z.string(),
+  provider: z.enum(["gemini", "mock"]),
+  warning: z.string().optional(),
+});
 
 async function enrichDocumentsWithLocalText(
   docs: TerminskiPlanInputDoc[]
@@ -86,7 +109,7 @@ async function enrichDocumentsWithLocalText(
           });
           preview =
             typeof parsed.text === "string"
-              ? parsed.text.trim().slice(0, 2000)
+              ? parsed.text.trim().slice(0, 2500)
               : "";
         } catch {
           preview = "";
@@ -97,7 +120,7 @@ async function enrichDocumentsWithLocalText(
             buffer,
             rec.originalFileName || rec.generatedFileName
           );
-          preview = (extracted.text || "").trim().slice(0, 2000);
+          preview = (extracted.text || "").trim().slice(0, 2500);
         } catch {
           preview = "";
         }
@@ -110,6 +133,21 @@ async function enrichDocumentsWithLocalText(
 }
 
 export async function POST(request: NextRequest) {
+  if (
+    !isSameOriginMutationRequest({
+      method: request.method,
+      headers: request.headers,
+      nextUrl: request.nextUrl,
+      cookies: request.cookies,
+      sessionCookieName: SESSION_COOKIE_NAME,
+    })
+  ) {
+    return NextResponse.json(
+      { error: "Varnostna zavrnitev: neveljaven izvor zahteve." },
+      { status: 403 }
+    );
+  }
+
   const token = request.cookies.get(SESSION_COOKIE_NAME)?.value;
   const session = await verifySessionToken(token);
   if (!session) {
@@ -122,7 +160,7 @@ export async function POST(request: NextRequest) {
   const clientIp = getClientIp(request);
   const limitResult = checkRateLimit(
     `terminski-plan:${clientIp}`,
-    20,
+    30,
     60 * 1000
   );
   if (!limitResult.allowed) {
@@ -163,32 +201,23 @@ export async function POST(request: NextRequest) {
     const enrichedDocs = await enrichDocumentsWithLocalText(
       parsed.data.documents
     );
-    const { items } = await generateTerminskiPlanItems(
-      enrichedDocs,
-      parsed.data.model
-    );
+    const generated = await generateTerminskiPlanItems(enrichedDocs, {
+      mode: parsed.data.mode,
+      requestedModel: parsed.data.model,
+    });
 
-    if (items.length === 0) {
-      return NextResponse.json({
-        ok: true,
-        count: 0,
-        empty: true,
-        message:
-          "Med potrjenimi dokumenti ni bilo zaznanih rokov ali nalog za terminski plan.",
-      });
-    }
+    const responsePayload = TerminskiPlanApiResponseSchema.parse({
+      ok: true,
+      items: generated.items,
+      skippedCount: generated.skippedCount,
+      modelUsed: generated.modelUsed,
+      provider: generated.provider,
+      ...(generated.warning ? { warning: generated.warning } : {}),
+    });
 
-    const workbook = buildTerminskiPlanWorkbook(items);
-    const buffer = await workbook.xlsx.writeBuffer();
-    const today = new Date().toISOString().slice(0, 10);
-
-    return new NextResponse(Buffer.from(buffer), {
+    return NextResponse.json(responsePayload, {
       status: 200,
       headers: {
-        "Content-Type":
-          "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-        "Content-Disposition": `attachment; filename="INPRO_GROUP_terminski_plan_${today}.xlsx"`,
-        "X-Terminski-Plan-Count": String(items.length),
         "Cache-Control": "no-store",
       },
     });
@@ -209,8 +238,7 @@ export async function POST(request: NextRequest) {
     const rawMessage = err instanceof Error ? err.message.trim() : "";
     return NextResponse.json(
       {
-        error:
-          rawMessage || "Priprava terminskega plana z AI ni uspela.",
+        error: rawMessage || "Priprava terminskega plana z AI ni uspela.",
       },
       { status: 500 }
     );

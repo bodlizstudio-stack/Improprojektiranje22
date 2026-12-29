@@ -203,6 +203,36 @@ function parseJsonCompanies(raw: FormDataEntryValue | null): CompanyOption[] {
   return DEFAULT_COMPANIES;
 }
 
+function buildFallbackTextPreviewFromExtraction(
+  fileName: string,
+  extraction: Awaited<ReturnType<typeof extractDocumentMetadata>>
+): string {
+  const f = extraction.fields;
+  const lines: string[] = [];
+  if (f.vrstaDokumenta) lines.push(`Vrsta dokumenta: ${f.vrstaDokumenta}`);
+  if (f.naslovnik) lines.push(`Naslovnik / izdajatelj: ${f.naslovnik}`);
+  if (f.vrstaStoritve) lines.push(`Opis / zadeva: ${f.vrstaStoritve}`);
+  if (f.datumDokumenta) lines.push(`Datum dokumenta: ${f.datumDokumenta}`);
+  if (f.datumPrejema) lines.push(`Datum prejema: ${f.datumPrejema}`);
+  if (f.stDobaviteljeveFakture) {
+    lines.push(`Št. dobaviteljeve fakture: ${f.stDobaviteljeveFakture}`);
+  }
+  if (f.stInterneFakture) {
+    lines.push(`Št. interne fakture: ${f.stInterneFakture}`);
+  }
+  if (f.bruto !== null && f.bruto !== undefined) {
+    lines.push(`Bruto znesek: ${f.bruto} ${f.valuta || "EUR"}`);
+  }
+  if (f.podjetje) lines.push(`Podjetje: ${f.podjetje}`);
+  if (f.placano) lines.push(`Status plačila: ${f.placano}`);
+  if (extraction.handwritingNote) {
+    lines.push(`Rokopis / opomba: ${extraction.handwritingNote}`);
+  }
+  return lines.length > 0
+    ? `[Vizualni izvleček (${fileName})]\n${lines.join("\n")}`.slice(0, 2500)
+    : `[Dokument: ${fileName}]`;
+}
+
 async function runExtractionAndBuildResponse(params: {
   fileName: string;
   extractedText: string;
@@ -282,10 +312,14 @@ async function runExtractionAndBuildResponse(params: {
       warnings.unshift(textExtractionWarning);
     }
 
+    const resolvedPreview =
+      extractedTextPreview.trim() ||
+      buildFallbackTextPreviewFromExtraction(fileName, extraction);
+
     return NextResponse.json({
       ...extraction,
       warnings,
-      ...(extractedTextPreview ? { extractedTextPreview } : {}),
+      extractedTextPreview: resolvedPreview,
     });
   } catch (err) {
     if (err instanceof AiRateLimitError) {

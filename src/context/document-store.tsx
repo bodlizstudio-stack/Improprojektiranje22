@@ -1003,6 +1003,7 @@ export function DocumentStoreProvider({
         },
         missingFields: [],
         warnings: [],
+        extractedTextPreview: rec.extractedTextPreview ?? null,
         dbId: null,
         localArchiveRelPath: null,
         archiveState: "saved",
@@ -1497,6 +1498,9 @@ export function DocumentStoreProvider({
           d.fileBytes?.byteLength ??
           d.file?.size ??
           null,
+        extractedTextPreview: d.extractedTextPreview
+          ? d.extractedTextPreview.slice(0, 2500)
+          : null,
         archivedOffDesk: Boolean(d.archivedOffDesk),
         confirmedAt: new Date().toISOString(),
       }));
@@ -3017,6 +3021,8 @@ export function DocumentStoreProvider({
     (uid: string, patch: Partial<DocumentMetadata>) => {
       let updatedSnapshot: WorkspaceDocument[] | null = null;
       let shouldSyncBrowser = false;
+      let localPatchTarget: { dbId: string; metadata: DocumentMetadata } | null =
+        null;
 
       setAllDocuments((prev) => {
         const next = prev.map((doc) => {
@@ -3197,14 +3203,7 @@ export function DocumentStoreProvider({
               patch.zalozenaSredstva !== undefined ||
               patch.vkljuciVTerminskiPlan !== undefined)
           ) {
-            void fetch(
-              `/api/documents/${encodeURIComponent(doc.dbId)}`,
-              {
-                method: "PATCH",
-                headers: { "Content-Type": "application/json" },
-                body: JSON.stringify({ metadata: nextMeta }),
-              }
-            ).catch(() => {});
+            localPatchTarget = { dbId: doc.dbId, metadata: nextMeta };
           }
 
           if (
@@ -3227,6 +3226,18 @@ export function DocumentStoreProvider({
         updatedSnapshot = next;
         return next;
       });
+
+      if (localPatchTarget) {
+        const { dbId, metadata } = localPatchTarget as {
+          dbId: string;
+          metadata: DocumentMetadata;
+        };
+        void fetch(`/api/documents/${encodeURIComponent(dbId)}`, {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ metadata }),
+        }).catch(() => {});
+      }
 
       if (shouldSyncBrowser && updatedSnapshot) {
         syncBrowserLedger(updatedSnapshot);
@@ -4109,7 +4120,7 @@ export function DocumentStoreProvider({
             ...doc,
             file: null,
             fileBytes: null,
-            extractedTextPreview: null,
+            extractedTextPreview: doc.extractedTextPreview ?? null,
             previewUrl: doc.dbId
               ? `/api/documents/${encodeURIComponent(doc.dbId)}/pdf`
               : "",
@@ -4195,7 +4206,7 @@ export function DocumentStoreProvider({
               ...doc,
               file: null,
               fileBytes: null,
-              extractedTextPreview: null,
+              extractedTextPreview: doc.extractedTextPreview ?? null,
               previewUrl: doc.dbId
                 ? `/api/documents/${encodeURIComponent(doc.dbId)}/pdf`
                 : "",

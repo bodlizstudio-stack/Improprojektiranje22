@@ -19,6 +19,7 @@ import {
   VERCEL_SAFE_UPLOAD_BYTES,
 } from "../src/lib/client-extract-payload";
 import { POST as extractRoutePost } from "../src/app/api/extract/route";
+import { POST as terminskiPlanRoutePost } from "../src/app/api/terminski-plan/route";
 import { NextRequest } from "next/server";
 import {
   allocateSequentialBulkIds,
@@ -60,17 +61,29 @@ import {
 } from "../src/lib/excel-export";
 import {
   chunkDocumentsForTerminskiPlan,
+  detectRelativeDeadlineInText,
   extractTerminskiPlanWithMockRules,
+  formatIgorAmount,
   generateTerminskiPlanItems,
+  normalizeIgorDate,
+  normalizeIgorOpis,
+  normalizeIgorTime,
   normalizeTerminskiPlanAiItems,
 } from "../src/lib/ai/terminski-plan";
 import {
   buildTerminskiPlanWorkbook,
   sortTerminskiPlanItems,
   TERMINSKI_PLAN_COLUMNS,
+  TERMINSKI_PLAN_COMPACT_COLUMNS,
   TERMINSKI_PLAN_DATE_NUM_FMT,
+  TERMINSKI_PLAN_EXTENDED_COLUMNS,
   TERMINSKI_PLAN_SHEET_NAME,
+  TERMINSKI_PLAN_TIME_NUM_FMT,
 } from "../src/lib/excel-terminski-plan";
+import {
+  appendItemsToExistingTerminskiPlanExcel,
+  inspectExistingTerminskiPlanExcel,
+} from "../src/lib/terminski-plan-excel-client";
 import { extractWithMockAdapter } from "../src/lib/ai/mock-adapter";
 import { extractDocumentMetadata } from "../src/lib/ai";
 import { parseNamingRuleLocally } from "../src/lib/ai/naming-rule";
@@ -3680,7 +3693,54 @@ async function run() {
     [71001]
   );
 
-  // 33.a Razdelitev v pakete: <=35 v 1 sam klic, >35 v pakete po 30
+  // 33.a Igorjevi deterministični normalizatorji: normalizeIgorOpis, normalizeIgorDate, normalizeIgorTime, formatIgorAmount
+  assert.equal(
+    normalizeIgorOpis("  telekom_slovenije , , pl. 38 e.,  "),
+    "TELEKOM SLOVENIJE, PL. 38 E"
+  );
+  // Nikoli ne sme odrezati zaključnega ", <ZNESEK> E" ali ", POTEK" pri dolgih opisih (>95 znakov)
+  const longOpisWithAmount = normalizeIgorOpis(
+    "ZELO DOLG NAZIV IZDAJATELJA IN UPRAVLJAVCA VEČSTANOVANJSKIH STAVB V LJUBLJANI TER OKOLICI ZA PROJEKT, PL. 38,45 E"
+  );
+  assert.ok(longOpisWithAmount.length <= 95);
+  assert.ok(
+    longOpisWithAmount.endsWith(", PL. 38,45 E"),
+    `Dolg opis mora ohraniti zaključek ', PL. 38,45 E', dobil: ${longOpisWithAmount}`
+  );
+  const longOpisWithPotek = normalizeIgorOpis(
+    "PONUDNIK SPLETNIH STORITEV IN DOMEN ZA SLOVENSKA PROJEKTANTSKA PODJETJA Z DOLGIM OPISOM STORITVE GOSTOVANJA, POTEK"
+  );
+  assert.ok(longOpisWithPotek.length <= 95);
+  assert.ok(
+    longOpisWithPotek.endsWith(", POTEK"),
+    `Dolg opis mora ohraniti zaključek ', POTEK', dobil: ${longOpisWithPotek}`
+  );
+
+  assert.equal(normalizeIgorDate("3.1.2027"), "03.01.2027");
+  assert.equal(normalizeIgorDate("3. 1. 2027."), "03.01.2027");
+  assert.equal(normalizeIgorDate("2027-01-03"), "03.01.2027");
+  assert.equal(normalizeIgorDate("28.12.26"), "28.12.2026");
+  assert.equal(normalizeIgorDate("31.02.2027"), "");
+  assert.equal(normalizeIgorDate("15.13.2027"), "");
+  assert.equal(normalizeIgorDate("01.01.1995"), "");
+
+  assert.equal(normalizeIgorTime("7:00"), "07.00");
+  assert.equal(normalizeIgorTime("7.00"), "07.00");
+  assert.equal(normalizeIgorTime("13:0"), "13.00");
+  assert.equal(normalizeIgorTime("13.0"), "13.00");
+  assert.equal(normalizeIgorTime("13h00"), "13.00");
+  assert.equal(normalizeIgorTime("13.00"), "13.00");
+  assert.equal(normalizeIgorTime("ob 17:15"), "17.15");
+  assert.equal(normalizeIgorTime("24:00"), "");
+  assert.equal(normalizeIgorTime("12:60"), "");
+  assert.equal(normalizeIgorTime("neveljavno"), "");
+
+  assert.equal(formatIgorAmount(82, "EUR"), "82 E");
+  assert.equal(formatIgorAmount(182.0, "EUR"), "182 E");
+  assert.equal(formatIgorAmount(38.45, "EUR"), "38,45 E");
+  assert.equal(formatIgorAmount(250, "USD"), "250 USD");
+
+  // Razdelitev v pakete: <=35 v 1 sam klic, >35 v pakete po 30
   assert.equal(chunkDocumentsForTerminskiPlan(Array.from({ length: 12 }, (_, i) => i)).length, 1);
   assert.equal(chunkDocumentsForTerminskiPlan(Array.from({ length: 35 }, (_, i) => i)).length, 1);
   const split65 = chunkDocumentsForTerminskiPlan(Array.from({ length: 65 }, (_, i) => i));
@@ -3689,29 +3749,53 @@ async function run() {
     [30, 30, 5]
   );
 
-  // 33.b Deterministična normalizacija AI odgovora: VSAK ročno obkljukan dokument MORA ostati v izhodu
+  // 33.b Več vrstic iz 1 dokumenta (sodna taksa + narok z uro), relativni rok (+15 dni), fallback brez izpada
+  const relDetected = detectRelativeDeadlineInText(
+    "Pozivamo vas, da vlogo dopolnite v 15 dneh od izdaje tega poziva.",
+    "12.12.2026",
+    "14.12.2026"
+  );
+  assert.ok(relDetected);
+  assert.equal(relDetected.computedDate, "27.12.2026");
+  assert.equal(relDetected.note, "(izračunano: +15 dni od 12.12.2026)");
+
   const tpInputDocs = [
     {
       id: 71001,
       vrstaDokumenta: "POŠTA" as const,
-      datumDokumenta: "23.12.2026",
-      datumPrejema: "24.12.2026",
+      datumDokumenta: "12.12.2026",
+      datumPrejema: "14.12.2026",
       naslovnik: "UE DOMŽALE",
-      vrstaStoritve: "POZIV K DOPOLNITVI VLOGE, ANTON GLAVAČ",
+      vrstaStoritve: "DOPOLNITEV VLOGE GD, MATEJ VIDMAR",
       podjetje: "INPRO GROUP D.O.O.",
-      generatedFilename: "71001_POŠTA__UE DOMŽALE_POZIV_ EUR_INPRO GROUP D.O.O._prejeto dne 24.12.2026.pdf",
-      extractedTextPreview: "Rok za dopolnitev: 9.1.2027. Odgovorni: Luka Povhe.",
+      sifraPodjetja: "6",
+      bruto: null,
+      valuta: "EUR",
+      placano: "",
+      stDobaviteljeveFakture: "",
+      stInterneFakture: "",
+      vkljuciVTerminskiPlan: true,
+      generatedFilename: "71001_POŠTA__UE DOMŽALE_DOPOLNITEV VLOGE_ EUR_INPRO GROUP D.O.O._prejeto dne 14.12.2026.pdf",
+      extractedTextPreview: "Poziv k dopolnitvi vloge v 15 dneh od izdaje.",
     },
     {
       id: 71002,
-      vrstaDokumenta: "P_RAČUN" as const,
-      datumDokumenta: "24.12.2026",
-      datumPrejema: "24.12.2026",
-      naslovnik: "PETROL",
-      vrstaStoritve: "",
-      podjetje: "INPRO GROUP D.O.O.",
-      generatedFilename: "71002_P_RAČUN_P-1_PETROL__61 EUR_INPRO GROUP D.O.O._prejeto dne 24.12.2026.pdf",
-      extractedTextPreview: "Rok plačila: 08.01.2027. Skupaj za plačilo: 61,00 EUR.",
+      vrstaDokumenta: "POŠTA" as const,
+      datumDokumenta: "18.12.2026",
+      datumPrejema: "19.12.2026",
+      naslovnik: "OKROŽNO SODIŠČE V LJUBLJANI",
+      vrstaStoritve: "OBREHT",
+      podjetje: "INPRO 22 DESIGN",
+      sifraPodjetja: "1",
+      bruto: 82,
+      valuta: "EUR",
+      placano: "",
+      stDobaviteljeveFakture: "",
+      stInterneFakture: "",
+      vkljuciVTerminskiPlan: true,
+      generatedFilename: "71002_POŠTA__OKROŽNO SODIŠČE_OBREHT_82 EUR_INPRO 22 DESIGN_prejeto dne 19.12.2026.pdf",
+      extractedTextPreview:
+        "Taksni nalog za sodno takso 82,00 EUR. Rok plačila: 28.12.2026. Glavna obravnava / narok dne 28.01.2027 ob 13:00, zadeva: Obreht.",
     },
     {
       id: 71003,
@@ -3721,87 +3805,186 @@ async function run() {
       naslovnik: "LUKA POVHE",
       vrstaStoritve: "PREGLED STATIKE, HIŠA NOVAK",
       podjetje: "INPRO GROUP D.O.O.",
+      sifraPodjetja: "6",
+      bruto: null,
+      valuta: "EUR",
+      placano: "",
+      stDobaviteljeveFakture: "",
+      stInterneFakture: "",
+      vkljuciVTerminskiPlan: true,
       generatedFilename: "71003_DOPIS__LUKA POVHE_PREGLED STATIKE_ EUR_INPRO GROUP D.O.O._izdano dne 20.12.2026.pdf",
       extractedTextPreview: "Prosim preglej statiko brez točnega datuma roka.",
     },
     {
       id: 71004,
-      vrstaDokumenta: "POŠTA" as const,
-      datumDokumenta: "22.12.2026",
-      datumPrejema: "22.12.2026",
-      naslovnik: "OBČINA VODICE",
-      vrstaStoritve: "SESTANEK ZA KOMUNALO",
+      vrstaDokumenta: "P_RAČUN" as const,
+      datumDokumenta: "15.12.2026",
+      datumPrejema: "16.12.2026",
+      naslovnik: "TELEKOM SLOVENIJE D.D.",
+      vrstaStoritve: "TELEKOMUNIKACIJE",
       podjetje: "INPRO GROUP D.O.O.",
-      generatedFilename: "71004_POŠTA__OBČINA VODICE_SESTANEK_ EUR_INPRO GROUP D.O.O._prejeto dne 22.12.2026.pdf",
-      extractedTextPreview: "Termin sestanka: 05.01.2027. Odgovorni: Žiga Povhe.",
+      sifraPodjetja: "6",
+      bruto: 38,
+      valuta: "EUR",
+      placano: "",
+      stDobaviteljeveFakture: "TS-2026-12",
+      stInterneFakture: "TS-2026-12",
+      vkljuciVTerminskiPlan: true,
+      generatedFilename: "71004_P_RAČUN_TS-2026-12_TELEKOM SLOVENIJE_38 EUR_INPRO GROUP D.O.O._prejeto dne 16.12.2026.pdf",
+      extractedTextPreview: "Rok plačila: 21.12.2026. Za plačilo: 38,00 EUR.",
     },
   ];
 
   const normalizedTp = normalizeTerminskiPlanAiItems(
     [
+      // Dokument 71002 vrne 2 ločeni vrstici (plačilo sodne takse + narok ob 13.00)!
       {
-        id: 71001,
-        rokTermin: "9.1.2027",
-        triBesede: "  dopolnitev_vloge\ngd!  ",
-        odgovornaOseba: " luka_povhe ",
-        povzetek: "Dopolniti vlogo\nza objekt Glavač in oddati na UE Domžale.",
+        sourceDocId: 71002,
+        opis: "okrožno_sodišče v ljubljani, pl. sodne takse, 82 e, inpro 22.",
+        datum: "28.12.2026",
+        ura: "",
+        povzetek: "Plačilo sodne takse po taksnem nalogu 82,00 EUR.",
+        tip: "Plačilo",
       },
       {
-        id: 71002,
-        rokTermin: "08.01.2027",
-        triBesede: "PLAČILO RAČUNA PETROL",
-        odgovornaOseba: "",
-        povzetek: "Plačati račun Petrol do roka.",
+        sourceDocId: 71002,
+        opis: "OKROŽNO SODIŠČE V LJUBLJANI, OBREHT",
+        datum: "28.1.2027",
+        ura: "13:0",
+        povzetek: "Glavna obravnava v zadevi Obreht.",
+        tip: "Sodišče / UE",
       },
+      // Dokument 71001 brez datuma iz AI -> izračuna relativni rok +15 dni od 12.12.2026 = 27.12.2026
       {
-        id: 99999,
-        rokTermin: "01.01.2027",
-        triBesede: "IZMIŠLJENI ID",
-        odgovornaOseba: "NEZNANO",
-        povzetek: "Ta ID ne obstaja.",
+        sourceDocId: 71001,
+        opis: "UE DOMŽALE, DOPOLNITEV VLOGE GD, MATEJ VIDMAR",
+        datum: "",
+        ura: "",
+        povzetek: "Dopolniti vlogo za gradbeno dovoljenje.\nOddaja na UE Domžale.",
+        tip: "Sodišče / UE",
       },
+      // Izmišljeni ID mora biti prezrt
       {
-        id: 71003,
-        rokTermin: "",
-        triBesede: "=SUM(1+1)",
-        odgovornaOseba: "+CMD()",
+        sourceDocId: 99999,
+        opis: "IZMIŠLJENI ID",
+        datum: "01.01.2027",
+        ura: "",
+        povzetek: "Ne obstaja.",
+      },
+      // Dokument 71003 s poskusom Formula Injection in brez datuma
+      {
+        sourceDocId: 71003,
+        opis: "=SUM(1+1)",
+        datum: "",
+        ura: "",
         povzetek: "@SUM(A1) daljši strokovni povzetek za preverjanje preloma vrstice v Excelu, da se nobena beseda ne odreže in da je višina vrstice ustrezno prilagojena.",
+        tip: "Projekt / Vloga",
       },
-      // ID 71004 je namerno izpuščen iz AI odgovora -> mora se dodati deterministična rezervna vrstica!
+      // Dokument 71004 (TELEKOM 38 E) je namerno izpuščen iz AI odgovora -> strežnik doda Igorjevo rezervno vrstico!
     ],
-    tpInputDocs
+    tpInputDocs,
+    { mode: "selected" }
   );
-  // Kronološki vrstni red: 08.01 (71002), 09.01 (71001), nato brez datuma po ID: 71003, 71004
-  assert.deepEqual(
-    normalizedTp.map((item) => item.id),
-    [71002, 71001, 71003, 71004]
-  );
-  assert.equal(normalizedTp[0]!.rokTermin, "08.01.2027");
-  assert.equal(normalizedTp[0]!.odgovornaOseba, "INPRO GROUP");
-  assert.equal(normalizedTp[1]!.rokTermin, "09.01.2027");
-  assert.equal(normalizedTp[1]!.triBesede, "DOPOLNITEV VLOGE GD");
-  assert.equal(normalizedTp[1]!.odgovornaOseba, "LUKA POVHE");
-  assert.ok(!normalizedTp[1]!.povzetek.includes("\n"));
-  assert.equal(normalizedTp[2]!.rokTermin, "");
-  assert.equal(normalizedTp[3]!.id, 71004);
-  assert.equal(normalizedTp[3]!.rokTermin, "");
-  assert.equal(normalizedTp[3]!.odgovornaOseba, "INPRO GROUP");
-  assert.equal(normalizedTp[3]!.triBesede, "SESTANEK ZA KOMUNALO");
 
-  // 33.c Lokalno pravilo brez API ključa vključi VSE 4 ročno obkljukane dokumente (tudi Petrol in dokument brez datuma)
-  const mockPlan = extractTerminskiPlanWithMockRules(tpInputDocs);
+  assert.equal(normalizedTp.length, 5, "4 dokumenti (eden z 2 dogodkoma + 1 fallback) = 5 vrstic");
+  // Vrstni red: 71004 (15.12 fallback datumDokumenta), 71001 (27.12 izračunano +15 dni), 71002-taksa (28.12), 71002-narok (28.01 ob 13.00), 71003 (brez datuma na dnu)
   assert.deepEqual(
-    mockPlan.map((item) => item.id),
-    [71004, 71002, 71001, 71003]
+    normalizedTp.map((item) => [item.sourceDocId, item.datum, item.ura]),
+    [
+      [71004, "15.12.2026", ""],
+      [71001, "27.12.2026", ""],
+      [71002, "28.12.2026", ""],
+      [71002, "28.01.2027", "13.00"],
+      [71003, "", ""],
+    ]
   );
-  assert.equal(mockPlan[0]!.rokTermin, "05.01.2027");
-  assert.equal(mockPlan[0]!.odgovornaOseba, "ŽIGA POVHE");
-  assert.equal(mockPlan[1]!.rokTermin, "08.01.2027");
-  assert.equal(mockPlan[1]!.odgovornaOseba, "INPRO GROUP");
-  assert.equal(mockPlan[3]!.rokTermin, "");
-  assert.equal(mockPlan[3]!.odgovornaOseba, "INPRO GROUP");
+  assert.equal(normalizedTp[0]!.opis, "TELEKOM SLOVENIJE, PL. 38 E");
+  assert.ok(
+    normalizedTp[1]!.povzetek.includes("(izračunano: +15 dni od 12.12.2026)"),
+    `Povzetek mora vsebovati oznako izračunanega roka, dobil: ${normalizedTp[1]!.povzetek}`
+  );
+  assert.equal(
+    normalizedTp[2]!.opis,
+    "OKROŽNO SODIŠČE V LJUBLJANI, PL. SODNE TAKSE, 82 E, INPRO 22"
+  );
+  assert.equal(normalizedTp[3]!.ura, "13.00");
 
-  // 33.d Skupinski Gemini klic: 4 dokumenti gredo v 1 sam HTTP klic; tudi če AI vrne samo 1, noben ne izpade
+  // Kronološko razvrščanje znotraj istega dne: celodnevni ("") -> 07.00 -> 10.00 -> 13.00 -> 17.15 + tie-break po opisu + brez datuma na koncu
+  const sortedSameDay = sortTerminskiPlanItems([
+    { sourceDocId: 1, opis: "BREZ DATUMA", datum: "", ura: "", povzetek: "", tip: "Ostalo", podjetje: "INPRO GROUP D.O.O.", sourceFilename: "" },
+    { sourceDocId: 2, opis: "MAM, LOG", datum: "22.12.2026", ura: "17.15", povzetek: "", tip: "Termin / Sestanek", podjetje: "INPRO GROUP D.O.O.", sourceFilename: "" },
+    { sourceDocId: 3, opis: "ZOB. ORD. MAT", datum: "22.12.2026", ura: "7:00", povzetek: "", tip: "Termin / Sestanek", podjetje: "INPRO GROUP D.O.O.", sourceFilename: "" },
+    { sourceDocId: 4, opis: "KLEMEN VAMPELJ, VLOŽI ZA PROJEKTNE POGOJE", datum: "22.12.2026", ura: "", povzetek: "", tip: "Projekt / Vloga", podjetje: "INPRO GROUP D.O.O.", sourceFilename: "" },
+    { sourceDocId: 5, opis: "ALOJZ POVHE, OBL. M", datum: "22.12.2026", ura: "10.00", povzetek: "", tip: "Termin / Sestanek", podjetje: "INPRO GROUP D.O.O.", sourceFilename: "" },
+  ]);
+  assert.deepEqual(
+    sortedSameDay.map((r) => [r.datum, normalizeIgorTime(r.ura), r.opis]),
+    [
+      ["22.12.2026", "", "KLEMEN VAMPELJ, VLOŽI ZA PROJEKTNE POGOJE"],
+      ["22.12.2026", "07.00", "ZOB. ORD. MAT"],
+      ["22.12.2026", "10.00", "ALOJZ POVHE, OBL. M"],
+      ["22.12.2026", "17.15", "MAM, LOG"],
+      ["", "", "BREZ DATUMA"],
+    ]
+  );
+
+  // 33.c Lokalno pravilo brez API ključa: 2 vrstici iz sodnega spisa + preskok že plačanega računa v "auto" načinu
+  const mockSelectedPlan = extractTerminskiPlanWithMockRules(tpInputDocs, {
+    mode: "selected",
+  });
+  assert.equal(
+    mockSelectedPlan.length,
+    5,
+    "Mock v selected načinu mora ustvariti 5 vrstic (vključno z 2 vrsticama iz sodnega spisa 71002)"
+  );
+  assert.ok(
+    mockSelectedPlan.some(
+      (i) =>
+        i.sourceDocId === 71002 &&
+        i.opis.includes("PL. SODNE TAKSE, 82 E, INPRO 22") &&
+        i.datum === "28.12.2026"
+    )
+  );
+  assert.ok(
+    mockSelectedPlan.some(
+      (i) =>
+        i.sourceDocId === 71002 &&
+        i.datum === "28.01.2027" &&
+        i.ura === "13.00"
+    )
+  );
+
+  const autoDocsWithPaid = [
+    ...tpInputDocs.map((d) => ({ ...d, vkljuciVTerminskiPlan: false })),
+    {
+      id: 71009,
+      vrstaDokumenta: "P_RAČUN" as const,
+      datumDokumenta: "20.12.2026",
+      datumPrejema: "20.12.2026",
+      naslovnik: "PETROL D.D.",
+      vrstaStoritve: "GORIVO",
+      podjetje: "INPRO GROUP D.O.O.",
+      sifraPodjetja: "6",
+      bruto: 55,
+      valuta: "EUR",
+      placano: "plačano",
+      stDobaviteljeveFakture: "P-99",
+      stInterneFakture: "P-99",
+      vkljuciVTerminskiPlan: false,
+      generatedFilename: "petrol.pdf",
+      extractedTextPreview: "Plačano s kartico.",
+    },
+  ];
+  const mockAutoPlan = extractTerminskiPlanWithMockRules(autoDocsWithPaid, {
+    mode: "auto",
+  });
+  assert.equal(
+    mockAutoPlan.some((i) => i.sourceDocId === 71009),
+    false,
+    "Že plačan račun Petrol mora biti v 'auto' načinu preskočen"
+  );
+
+  // 33.d Skupinski Gemini klic: <=35 dokumentov gre v 1 sam HTTP klic; v selected načinu noben ne izpade
   const prevKeyTp = process.env.GEMINI_API_KEY;
   const prevFetchTp = globalThis.fetch;
   try {
@@ -3819,11 +4002,12 @@ async function run() {
                     text: JSON.stringify({
                       items: [
                         {
-                          id: 71001,
-                          rokTermin: "9.1.2027",
-                          triBesede: "DOPOLNITEV VLOGE GD",
-                          odgovornaOseba: "LUKA POVHE",
-                          povzetek: "Oddati dopolnitev na UE Domžale.",
+                          sourceDocId: 71004,
+                          opis: "TELEKOM SLOVENIJE, PL. 38 E",
+                          datum: "21.12.2026",
+                          ura: "",
+                          povzetek: "Plačilo računa Telekom 38 EUR.",
+                          tip: "Plačilo",
                         },
                       ],
                     }),
@@ -3838,67 +4022,363 @@ async function run() {
       );
     }) as typeof fetch;
 
-    const batchRes = await generateTerminskiPlanItems(tpInputDocs, "gemini-3.5-flash-lite");
+    const batchRes = await generateTerminskiPlanItems(tpInputDocs, {
+      mode: "selected",
+      requestedModel: "gemini-3.5-flash-lite",
+    });
     assert.equal(fetchCalls, 1, "Paket <= 35 dokumentov mora opraviti natanko 1 AI klic");
     assert.equal(batchRes.provider, "gemini");
     assert.equal(batchRes.items.length, 4, "Noben ročno obkljukan dokument ne sme izpasti");
-    assert.equal(batchRes.items[0]!.id, 71001);
-    assert.equal(batchRes.items[0]!.rokTermin, "09.01.2027");
+    assert.equal(batchRes.skippedCount, 0);
   } finally {
     globalThis.fetch = prevFetchTp;
     if (prevKeyTp === undefined) delete process.env.GEMINI_API_KEY;
     else process.env.GEMINI_API_KEY = prevKeyTp;
   }
 
-  // 33.e Generiranje 9-stolpčnega Excela INPRO_GROUP_terminski_plan_*.xlsx
+  // 33.e Generiranje NOVEGA Excela v obeh načinih (kompaktni A:C in razširjeni A:I) + eksplicitni tekst '@' za URA ("07.00", "10.00")
+  assert.equal(TERMINSKI_PLAN_COMPACT_COLUMNS.length, 3);
+  assert.equal(TERMINSKI_PLAN_EXTENDED_COLUMNS.length, 9);
   assert.equal(TERMINSKI_PLAN_COLUMNS.length, 9);
-  const planWb = buildTerminskiPlanWorkbook(sortTerminskiPlanItems(normalizedTp));
+
+  const excelTestItems = [
+    ...normalizedTp,
+    {
+      sourceDocId: 71005,
+      opis: "ZOB. ORD. MAT",
+      datum: "12.01.2027",
+      ura: "07.00",
+      povzetek: "Jutranji termin ob 07.00.",
+      tip: "Termin / Sestanek" as const,
+      podjetje: "INPRO GROUP D.O.O.",
+      status: "Odprto" as const,
+      sourceFilename: "termin_07.pdf",
+    },
+    {
+      sourceDocId: 71006,
+      opis: "ALOJZ POVHE, OBL. M",
+      datum: "03.01.2027",
+      ura: "10.00",
+      povzetek: "Termin ob 10.00.",
+      tip: "Termin / Sestanek" as const,
+      podjetje: "INPRO GROUP D.O.O.",
+      status: "Odprto" as const,
+      sourceFilename: "termin_10.pdf",
+    },
+  ];
+
+  // 1) Kompaktni način (3 stolpci: A · B · C)
+  const compactWb = buildTerminskiPlanWorkbook(excelTestItems, { layout: "compact" });
+  const compactBuf = await compactWb.xlsx.writeBuffer();
+  const readCompactWb = new ExcelJS.Workbook();
+  await readCompactWb.xlsx.load(compactBuf);
+  const compactSheet = readCompactWb.getWorksheet(TERMINSKI_PLAN_SHEET_NAME)!;
+  assert.ok(compactSheet);
+  assert.equal(compactSheet.getRow(1).getCell(1).value, "OPIS / ZADEVA");
+  assert.equal(compactSheet.getRow(1).getCell(2).value, "DATUM");
+  assert.equal(compactSheet.getRow(1).getCell(3).value, "URA");
+  assert.equal(compactSheet.getRow(1).getCell(4).value, null);
+  assert.equal(compactSheet.autoFilter, "A1:C8");
+  assert.equal(compactSheet.pageSetup.paperSize, 9);
+  assert.equal(compactSheet.pageSetup.orientation, "portrait");
+  assert.equal(compactSheet.pageSetup.fitToPage, true);
+  assert.equal(compactSheet.pageSetup.printTitlesRow, "1:1");
+
+  // Preveri, da sta "10.00" (vrstica 5: 03.01.2027) in "07.00" (vrstica 6: 12.01.2027) zapisana kot NIZ s formatom '@' (NE 10 ali 7!)
+  const row10 = compactSheet.getRow(5);
+  assert.equal(row10.getCell(3).value, "10.00");
+  assert.equal(typeof row10.getCell(3).value, "string");
+  assert.equal(row10.getCell(3).numFmt, TERMINSKI_PLAN_TIME_NUM_FMT);
+
+  const row07 = compactSheet.getRow(6);
+  assert.equal(row07.getCell(3).value, "07.00");
+  assert.equal(typeof row07.getCell(3).value, "string");
+  assert.equal(row07.getCell(3).numFmt, TERMINSKI_PLAN_TIME_NUM_FMT);
+
+  // 2) Razširjeni način (9 stolpcev: A:C enako Igorju + D:I podrobnosti)
+  const planWb = buildTerminskiPlanWorkbook(excelTestItems, { layout: "extended" });
   const planBuf = await planWb.xlsx.writeBuffer();
   const readPlanWb = new ExcelJS.Workbook();
   await readPlanWb.xlsx.load(planBuf);
-  const planSheet = readPlanWb.getWorksheet(TERMINSKI_PLAN_SHEET_NAME);
+  const planSheet = readPlanWb.getWorksheet(TERMINSKI_PLAN_SHEET_NAME)!;
   assert.ok(planSheet, "List 'Terminski plan' mora obstajati");
   assert.equal(planSheet.views[0]?.state, "frozen");
   assert.equal((planSheet.views[0] as { ySplit?: number })?.ySplit, 1);
-  assert.equal(planSheet.autoFilter, "A1:I5");
+  assert.equal(planSheet.autoFilter, "A1:I8");
+  assert.equal(planSheet.pageSetup.paperSize, 9);
+  assert.equal(planSheet.pageSetup.orientation, "landscape");
+  assert.equal(planSheet.pageSetup.fitToPage, true);
+  assert.equal(planSheet.pageSetup.printTitlesRow, "1:1");
 
-  const expectedHeaders = [
-    "ROK / TERMIN",
-    "3 BESEDE (NALOGA)",
+  const expectedExtendedHeaders = [
+    "OPIS / ZADEVA",
+    "DATUM",
+    "URA",
     "POVZETEK",
-    "KDO / ODGOVORNI",
-    "PROJEKT / STRANKA",
+    "TIP",
     "PODJETJE",
-    "VRSTA DOK.",
+    "STATUS",
     "ID DOK.",
     "IME DATOTEKE",
   ];
-  expectedHeaders.forEach((header, idx) => {
+  expectedExtendedHeaders.forEach((header, idx) => {
     assert.equal(planSheet.getRow(1).getCell(idx + 1).value, header);
   });
 
-  // Prva podatkovna vrstica mora biti najbližji rok (08.01.2027) kot pravi UTC Excel Date
-  const firstDueCell = planSheet.getRow(2).getCell(1);
-  assert.ok(firstDueCell.value instanceof Date, "ROK / TERMIN mora biti pravi Excel Date");
-  assert.equal(firstDueCell.value.toISOString().slice(0, 10), "2027-01-08");
+  // Prva podatkovna vrstica: pravi UTC Excel Date v stolpcu B
+  const firstDueCell = planSheet.getRow(2).getCell(2);
+  assert.ok(firstDueCell.value instanceof Date, "DATUM v stolpcu B mora biti pravi UTC Excel Date");
+  assert.equal(firstDueCell.value.toISOString().slice(0, 10), "2026-12-15");
   assert.equal(firstDueCell.numFmt, TERMINSKI_PLAN_DATE_NUM_FMT);
-  assert.equal(planSheet.getRow(2).getCell(2).value, "PLAČILO RAČUNA PETROL");
-  assert.equal(planSheet.getRow(2).getCell(3).alignment?.wrapText, true);
-  assert.equal(planSheet.getRow(2).getCell(8).value, 71002);
+  assert.equal(planSheet.getRow(2).getCell(1).value, "TELEKOM SLOVENIJE, PL. 38 E");
+  assert.equal(planSheet.getRow(2).getCell(4).alignment?.wrapText, true);
+  assert.equal(planSheet.getRow(2).getCell(7).value, "Odprto");
+  assert.equal(planSheet.getRow(2).getCell(7).dataValidation?.type, "list");
+  assert.equal(planSheet.getRow(2).getCell(8).value, 71004);
 
-  // Tretja podatkovna vrstica (brez datuma, 71003) mora imeti zaščito proti Excel Formula Injection
-  const injectionRow = planSheet.getRow(4);
-  assert.equal(injectionRow.getCell(1).value, "");
-  assert.equal(injectionRow.getCell(2).value, "'=SUM(1+1)");
-  assert.ok(String(injectionRow.getCell(3).value).startsWith("'@SUM(A1)"));
-  assert.equal(injectionRow.getCell(4).value, "'+CMD()");
-  assert.ok((injectionRow.height ?? 0) > 30, "Daljši povzetek mora povečati višino vrstice");
+  // Preveri pogojno oblikovanje v XML lista
+  const planZipCheck = await JSZip.loadAsync(Buffer.from(planBuf));
+  const planSheetXml = await planZipCheck.file("xl/worksheets/sheet1.xml")!.async("string");
+  assert.ok(planSheetXml.includes("<conditionalFormatting"), "List mora vsebovati conditionalFormatting");
+  assert.ok(planSheetXml.includes("<dataValidations"), "List mora vsebovati dataValidations za STATUS");
 
-  // Četrta podatkovna vrstica (brez datuma, 71004) je deterministična rezervna vrstica
-  const fallbackRow = planSheet.getRow(5);
-  assert.equal(fallbackRow.getCell(1).value, "");
-  assert.equal(fallbackRow.getCell(4).value, "INPRO GROUP");
-  assert.equal(fallbackRow.getCell(8).value, 71004);
+  // Zadnja vrstica (brez datuma, 71003) mora imeti zaščito proti Excel Formula Injection
+  const injectionRow = planSheet.getRow(8);
+  assert.equal(injectionRow.getCell(1).value, "'=SUM(1+1)");
+  assert.equal(injectionRow.getCell(2).value, "");
+  assert.ok(String(injectionRow.getCell(4).value).startsWith("'@SUM(A1)"));
+  assert.ok((injectionRow.height ?? 0) > 28, "Daljši povzetek mora povečati višino vrstice");
+
+  // 33.f Dopisovanje v simuliran Igorjev obstoječi Terminski plan .xlsx (vrstice 1–7 zamrznjena glava + vrstice 8–247) + zavrnitev .xls + POST /api/terminski-plan
+  const igorExistingWb = new ExcelJS.Workbook();
+  const igorWs = igorExistingWb.addWorksheet("List1", {
+    views: [{ state: "frozen", ySplit: 7 }],
+  });
+  igorWs.mergeCells("A1:C1");
+  igorWs.getCell("A1").value = "TERMIN IN REŽIJE PISARNA";
+  igorWs.getCell("A2").value = "Opomba pisarna";
+  igorWs.getCell("B5").value = { formula: "SUM(10,20)", result: 30 };
+  igorWs.getRow(6).getCell(1).value = "Elektro";
+  igorWs.getRow(6).getCell(2).value = "Petrol - plin";
+  igorWs.getRow(6).getCell(3).value = "Odpadki";
+  igorWs.getRow(6).getCell(4).value = "Kanalizacija";
+  for (let c = 1; c <= 4; c += 1) {
+    const greenCell = igorWs.getRow(7).getCell(c);
+    greenCell.fill = {
+      type: "pattern",
+      pattern: "solid",
+      fgColor: { argb: "FF92D050" },
+    };
+  }
+  igorWs.getRow(7).getCell(1).value = "25.6.201";
+
+  // Napolni vrstice 8..247 (240 obstoječih vrstic, zadnje enake Igorjevemu dejanskemu Excelu)
+  for (let r = 8; r <= 245; r += 1) {
+    const row = igorWs.getRow(r);
+    row.getCell(1).value = r === 233 ? "TELEKOM SLOVENIJE, PL. 38 E" : `OBSTOJEČA ZADEVA ${r}`;
+    row.getCell(2).value =
+      r === 233
+        ? new Date(Date.UTC(2026, 11, 21))
+        : new Date(Date.UTC(2026, 10, 1 + ((r - 8) % 25)));
+    row.getCell(2).numFmt = "dd.mm.yyyy";
+    row.getCell(1).font = { name: "Calibri", size: 11 };
+  }
+  igorWs.getRow(246).getCell(1).value = "ZOB. ORD. MAT.";
+  igorWs.getRow(246).getCell(2).value = new Date(Date.UTC(2027, 0, 12));
+  igorWs.getRow(246).getCell(2).numFmt = "dd.mm.yyyy";
+  igorWs.getRow(246).getCell(3).value = "07.00";
+  igorWs.getRow(246).getCell(3).numFmt = "@";
+
+  igorWs.getRow(247).getCell(1).value = "OKRAJNO SODIŠČE V ŠMARJU PRI JELŠAH, OBREHT";
+  igorWs.getRow(247).getCell(2).value = new Date(Date.UTC(2027, 0, 28));
+  igorWs.getRow(247).getCell(2).numFmt = "dd.mm.yyyy";
+  igorWs.getRow(247).getCell(3).value = "13.00";
+  igorWs.getRow(247).getCell(3).numFmt = "@";
+  igorWs.getRow(247).getCell(4).value = "IGORJEVA DESNA OPOMBA";
+
+  const igorExistingBytes = new Uint8Array(await igorExistingWb.xlsx.writeBuffer());
+  const igorMeta = await inspectExistingTerminskiPlanExcel(
+    igorExistingBytes,
+    "Igor_Terminski_Plan.xlsx"
+  );
+  assert.equal(igorMeta.frozenRowCount, 7);
+  assert.equal(igorMeta.protectedTopRows, 7);
+  assert.equal(igorMeta.dataStartRow, 8);
+  assert.equal(igorMeta.lastDataRow, 247);
+  assert.equal(igorMeta.existingRowCount, 240);
+  assert.equal(igorMeta.lastDate, "28.01.2027");
+
+  const igorAppended = await appendItemsToExistingTerminskiPlanExcel({
+    existingBytes: igorExistingBytes,
+    existingFileName: "Igor_Terminski_Plan.xlsx",
+    layout: "compact",
+    sortUnderHeader: false,
+    skipDuplicates: true,
+    items: [
+      // Natančen dvojnik vrstice 233 -> mora biti preskočen!
+      {
+        sourceDocId: 71004,
+        opis: "TELEKOM SLOVENIJE, PL. 38 E",
+        datum: "21.12.2026",
+        ura: "",
+        povzetek: "Dvojnik.",
+        tip: "Plačilo",
+        podjetje: "INPRO GROUP D.O.O.",
+        sourceFilename: "ts.pdf",
+      },
+      // Nova vrstica z uro 07.00
+      {
+        sourceDocId: 71020,
+        opis: "UE DOMŽALE, OGLED TERENA",
+        datum: "02.02.2027",
+        ura: "7:00",
+        povzetek: "Ogled ob 07.00.",
+        tip: "Termin / Sestanek",
+        podjetje: "INPRO GROUP D.O.O.",
+        sourceFilename: "ogled.pdf",
+      },
+      // Nova vrstica s poskusom Formula Injection
+      {
+        sourceDocId: 71021,
+        opis: "=CMD() NAPAD",
+        datum: "05.02.2027",
+        ura: "",
+        povzetek: "Test varnosti.",
+        tip: "Ostalo",
+        podjetje: "INPRO GROUP D.O.O.",
+        sourceFilename: "test.pdf",
+      },
+    ],
+  });
+
+  assert.equal(igorAppended.skippedDuplicatesCount, 1, "Obstoječa vrstica Telekom mora biti preskočena kot dvojnik");
+  assert.equal(igorAppended.addedCount, 2);
+  assert.equal(igorAppended.protectedTopRows, 7);
+  assert.equal(igorAppended.newLastRow, 249);
+  assert.ok(igorAppended.outputFileName.startsWith("Igor_Terminski_Plan_posodobljen_"));
+
+  const verifyIgorWb = new ExcelJS.Workbook();
+  const igorArrBuf = new ArrayBuffer(igorAppended.bytes.byteLength);
+  new Uint8Array(igorArrBuf).set(igorAppended.bytes);
+  await verifyIgorWb.xlsx.load(igorArrBuf);
+  const verifyIgorWs = verifyIgorWb.getWorksheet("List1")!;
+
+  // Zgornjih 7 fiksnih vrstic mora biti 100 % nedotaknjenih!
+  assert.equal((verifyIgorWs.views[0] as { ySplit?: number })?.ySplit, 7);
+  assert.equal(verifyIgorWs.getCell("A1").value, "TERMIN IN REŽIJE PISARNA");
+  assert.equal(verifyIgorWs.getCell("A2").value, "Opomba pisarna");
+  assert.equal((verifyIgorWs.getCell("B5").value as { formula?: string })?.formula, "SUM(10,20)");
+  assert.equal(verifyIgorWs.getRow(6).getCell(1).value, "Elektro");
+  assert.equal(verifyIgorWs.getRow(6).getCell(2).value, "Petrol - plin");
+  assert.equal(verifyIgorWs.getRow(6).getCell(3).value, "Odpadki");
+  assert.equal(verifyIgorWs.getRow(6).getCell(4).value, "Kanalizacija");
+  assert.equal(verifyIgorWs.getRow(7).getCell(1).value, "25.6.201");
+  assert.equal(
+    (verifyIgorWs.getRow(7).getCell(1).fill as { fgColor?: { argb?: string } })?.fgColor?.argb,
+    "FF92D050",
+    "Zeleno polnilo vrstice 7 mora ostati 100 % nedotaknjeno"
+  );
+  assert.equal(verifyIgorWs.getRow(247).getCell(4).value, "IGORJEVA DESNA OPOMBA");
+
+  // Preveri novi dopisani vrstici 248 in 249
+  const appended248 = verifyIgorWs.getRow(248);
+  assert.equal(appended248.getCell(1).value, "UE DOMŽALE, OGLED TERENA");
+  assert.ok(appended248.getCell(2).value instanceof Date);
+  assert.equal((appended248.getCell(2).value as Date).toISOString().slice(0, 10), "2027-02-02");
+  assert.equal(appended248.getCell(3).value, "07.00");
+  assert.equal(typeof appended248.getCell(3).value, "string");
+  assert.equal(appended248.getCell(3).numFmt, "@");
+  assert.equal(appended248.getCell(4).value, null, "Kompaktni dopis ne sme pisati v stolpce D+");
+
+  const appended249 = verifyIgorWs.getRow(249);
+  assert.equal(appended249.getCell(1).value, "'=CMD() NAPAD");
+
+  // Preveri še sortUnderHeader: true -> vrstice 1..7 ostanejo nedotaknjene, vrstica z 01.01.2026 gre na vrstico 8!
+  const igorSorted = await appendItemsToExistingTerminskiPlanExcel({
+    existingBytes: igorExistingBytes,
+    existingFileName: "Igor_Terminski_Plan.xlsx",
+    layout: "compact",
+    sortUnderHeader: true,
+    items: [
+      {
+        sourceDocId: 71022,
+        opis: "NAJZGODNEJŠI ROK POD GLAVO",
+        datum: "02.01.2026",
+        ura: "08.00",
+        povzetek: "",
+        tip: "Ostalo",
+        podjetje: "INPRO GROUP D.O.O.",
+        sourceFilename: "",
+      },
+    ],
+  });
+  const verifySortedWb = new ExcelJS.Workbook();
+  const sortedArr = new ArrayBuffer(igorSorted.bytes.byteLength);
+  new Uint8Array(sortedArr).set(igorSorted.bytes);
+  await verifySortedWb.xlsx.load(sortedArr);
+  const verifySortedWs = verifySortedWb.getWorksheet("List1")!;
+  assert.equal(verifySortedWs.getRow(6).getCell(1).value, "Elektro");
+  assert.equal(verifySortedWs.getRow(7).getCell(1).value, "25.6.201");
+  assert.equal(verifySortedWs.getRow(8).getCell(1).value, "NAJZGODNEJŠI ROK POD GLAVO");
+  assert.equal(verifySortedWs.getRow(8).getCell(3).value, "08.00");
+
+  // Zavrnitev starega .xls (magic bytes D0 CF 11 E0) pri Terminskem planu
+  const oldIgorXls = new Uint8Array([0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1, 0, 0]);
+  await assert.rejects(
+    () => inspectExistingTerminskiPlanExcel(oldIgorXls, "Igor_stari.xls"),
+    (err: unknown) =>
+      err instanceof Error && err.message === LEGACY_XLS_ERROR_MESSAGE
+  );
+
+  // Preveri POST /api/terminski-plan (CSRF, Auth in JSON predogled brez GEMINI_API_KEY -> status 200 z warningom, nikoli 500)
+  const prevSecretTpApi = process.env.SESSION_SECRET;
+  const prevKeyTpApi = process.env.GEMINI_API_KEY;
+  try {
+    process.env.SESSION_SECRET = "test-session-secret-terminski-plan-route-33f";
+    delete process.env.GEMINI_API_KEY;
+    const tpToken = await createSessionToken("igor@inprogroup.si");
+    const tpCookie = `${SESSION_COOKIE_NAME}=${tpToken}`;
+
+    const csrfEvilReq = new NextRequest("http://localhost:7000/api/terminski-plan", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Origin: "https://evil.example",
+        cookie: tpCookie,
+      },
+      body: JSON.stringify({ docs: tpInputDocs, mode: "selected" }),
+    });
+    const csrfEvilRes = await terminskiPlanRoutePost(csrfEvilReq);
+    assert.equal(csrfEvilRes.status, 403, "Tuj Origin mora vrniti 403");
+
+    const validTpReq = new NextRequest("http://localhost:7000/api/terminski-plan", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Origin: "http://localhost:7000",
+        cookie: tpCookie,
+      },
+      body: JSON.stringify({ docs: tpInputDocs, mode: "selected" }),
+    });
+    const validTpRes = await terminskiPlanRoutePost(validTpReq);
+    assert.equal(validTpRes.status, 200);
+    const validTpBody = (await validTpRes.json()) as {
+      ok: boolean;
+      items: Array<{ sourceDocId: number; opis: string; datum: string; ura: string }>;
+      skippedCount: number;
+      modelUsed: string;
+      warning?: string;
+    };
+    assert.equal(validTpBody.ok, true);
+    assert.equal(validTpBody.items.length, 5);
+    assert.equal(validTpBody.modelUsed, "mock");
+    assert.ok(validTpBody.warning?.includes("GEMINI_API_KEY"));
+  } finally {
+    if (prevSecretTpApi === undefined) delete process.env.SESSION_SECRET;
+    else process.env.SESSION_SECRET = prevSecretTpApi;
+    if (prevKeyTpApi === undefined) delete process.env.GEMINI_API_KEY;
+    else process.env.GEMINI_API_KEY = prevKeyTpApi;
+  }
 
   // 33.g End-to-end preverjanja: zavrnitev nedovoljenih končnic / lažnega PDF, EML base64/QP, kratek EML in ZIP datumDokumenta
   for (const [badName, badContent] of [
